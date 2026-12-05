@@ -1,6 +1,7 @@
 # qwen4-35B-A3B-metal
 
-A single-model inference server for Qwen4-35B-A3B on Apple silicon, with an OpenAI-compatible API.
+A single-model inference server for [Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)
+on Apple silicon, with an OpenAI-compatible API.
 It is written from scratch for this one model and for Metal: it does not link llama.cpp or ggml.
 
 On the machine it was built on (M5 Max, 128 GB) it processes prompts at 1,800–2,500 tokens per
@@ -27,6 +28,7 @@ make                                              # builds ./qwen4-server
 mkdir -p models                                   # put both shards of a model file here, for example
 #   Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
 #   Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf
+#   (from https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)
 
 ./qwen4-server --verbose --model models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
 ```
@@ -58,7 +60,8 @@ the server looks at `$QWEN4_MODEL`, then for `Qwen4-35B-A3B-UD-Q4_K_M-00001-of-0
 | `Qwen4-35B-A3B-UD-Q4_K_M` | 35 GB |
 | `Qwen4-35B-A3B-UD-IQ2_M` | 27 GB |
 
-These three files were tested. Pass the first shard (`-00001-of-00002.gguf`); the second, which
+These three files were tested; they come from
+[unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF). Pass the first shard (`-00001-of-00002.gguf`); the second, which
 holds the model's n-gram embedding table (11–22 GB), is found next to it and is only memory-mapped:
 a token reads a few rows of it.
 
