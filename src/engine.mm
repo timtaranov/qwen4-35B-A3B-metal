@@ -1,0 +1,1975 @@
+// Qwen4-35B-A3B inference engine for Apple silicon (Metal).
+//
+// Architecture (GGUF arch "qwen4exp"): 40 blocks on a residual of 4 parallel streams ("hyper-connections").
+// Before each sub-block a low-rank mixer reads all streams and produces its 2048-wide input; the output is
+// added back to every stream with a per-stream weight.  Every 4th block is attention (16 heads, 2 KV heads,
+// sigmoid output gate) over a selection of earlier positions: an indexer scores blocks of 4 positions and
+// the query attends to the best 512 blocks plus the incomplete tail block.  The other blocks are gated
+// delta-net layers.  The feed-forward part is 8 of 256 experts plus a shared expert.  One layer adds n-gram
+// hash embeddings (PLE) to the residual.  One extra block drafts next tokens (MTP).
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <Accelerate/Accelerate.h>
+
+#include "engine.h"
+#include "gguf.h"
+#include "weights.h"
+
+#include <algorithm>
+#include <atomic>
+#include <mutex>
+#include <thread>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <vector>
+
+#include "kernels_metal.h"   // generated: kernels_metal_src[] / kernels_metal_src_len
+
+namespace qw {
+
+namespace {
+
+double now_s() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// ---- argument structs (must match kernels.metal) -------------------------------------------------
+struct XArgs { uint32_t rows, K, dstRow0, blk, blkStride, pad0, pad1, pad2; };
+struct GemmArgs { uint32_t N, M, K, ldb, ldc, pad0, pad1, pad2; };
+struct GemmSArgs { uint32_t N, M, K, ldb, ldc, k0, ks, acc; };
+struct GatesArgs { uint32_t N, ldp, col, slot0, mask, pad0, pad1, pad2; };
+struct GPrepArgs { uint32_t N; int32_t pos0; uint32_t ldp, slot0, mask; float eps; uint32_t pad0, pad1; };
+struct HistArgs { uint32_t N, pos0, ldp, n0; };
+struct GdnArgs { uint32_t nSteps, slot0, mask, storeAfter, outFrom, ldo; float scale; uint32_t snapAfter; };
+struct GPostArgs { uint32_t N, ldp, zcol, ldo; float eps; uint32_t pad0, pad1, pad2; };
+struct APrepArgs { uint32_t N, pos0, ldp, u0; float qscale, eps; uint32_t pad0, pad1; };
+struct MvArgs { uint32_t K, ldx, ldy, pad; };
+struct HcNormArgs { uint32_t N; float eps; uint32_t hasAdd, ldi, injCol, wantOut, pad1, pad2; };
+struct HcLoArgs { uint32_t N, ldi, asFloat, pad1; };
+struct HcMixArgs { uint32_t N, ldo, pad0, pad1; };
+struct ASelArgs { uint32_t N, pos0, ldp, nDense, ldo, pad0, pad1, pad2; };
+struct IdxArgs { uint32_t N, pos0, ldp; float eps; };
+struct PoolArgs { uint32_t b0, nb; float eps; uint32_t pad; };
+struct ScoreArgs { uint32_t n0, nTok, nPool, ldS; float scale; uint32_t pad0, pad1, pad2; };
+struct RouterArgs { uint32_t N, rows, pad0, pad1; };
+struct GatherArgs { uint32_t n, K, pad0, pad1; };
+struct GemmEArgs { uint32_t M, K, ldb, ldc; };
+struct ActArgs { uint32_t N, F, pad0, pad1; };
+struct MergeArgs { uint32_t N, pad0, pad1, pad2; };
+struct PleArgs { uint32_t N, pos0; float eps; uint32_t pad; };
+struct PleHistArgs { uint32_t N, pos0, n0, pad; };
+struct DMixArgs { uint32_t ldlo, ldo, pad0, pad1; };
+struct RankArgs { uint32_t pos0, n0, ldS, pad; };
+struct MtpInArgs { uint32_t N; float eps; uint32_t shift, pad; };
+struct DAttnArgs { uint32_t N, pos0, nDense, ldp, ldo, ldS, pad0, pad1; };
+struct MvXArgs { uint32_t K, ldx, ldy, rowsPer; };
+struct RankFArgs { uint32_t pos0, n0, ldS, c, ldC, pad0, pad1, pad2; };
+struct MvCArgs { uint32_t K, ldx, ldy, rowsPer; };
+struct ExpDnArgs { uint32_t ldo, pad0, pad1, pad2; };
+
+struct B {
+    id<MTLBuffer> buf;
+    size_t off = 0;
+    B(id<MTLBuffer> b, size_t o = 0) : buf(b), off(o) {}
+};
+
+const int HSLOTS = 16;     // position ring slots (kernels.metal)
+const int PSLOTS = 32;     // slots of the n-gram embedding ring (kernels.metal)
+const int BMAX = 4;        // max tokens per generation pass (kernels.metal)
+const int TILE = 64;       // GEMM tile (kernels.metal)
+
+// ---- model description -----------------------------------------------------------------------------
+struct HParams {
+    int D = 0, HC = 0, LR = 0, NH = 0, NKV = 0, DH = 0, GKH = 0, GVH = 0, DS = 0, NCONV = 0;
+    int NE = 0, NU = 0, FE = 0, FS = 0, IH = 0, ID = 0, KP = 0, TOPP = 0;
+    int nLayers = 0, vocab = 0, ropeDims = 0;
+    float eps = 1e-6f, ropeBase = 10000.0f;
+    // n-gram hash embeddings
+    int pleLayer = -1, pleGram = 0, plePer = 0, pleHeads = 0, pleDim = 0, pleKern = 0;
+    int64_t pleEos = 0;
+    std::vector<uint64_t> pleMul, pleOff, pleVoc;
+};
+
+// A matrix: rows of K weights in one buffer, as runs of rows ("segments") that share a row format.
+struct Seg {
+    int fmt = F_H;
+    uint32_t rows = 0, row0 = 0;     // row0: first row of the segment in the matrix
+    size_t off = 0;                  // byte offset in the buffer
+};
+struct Mat {
+    id<MTLBuffer> buf;
+    std::vector<Seg> segs;
+    uint32_t rows = 0, K = 0;
+    bool direct() const { return segs.size() == 1 && segs[0].fmt == F_H; }   // usable as an FP16 matrix as it is
+};
+
+struct LayerW {
+    bool attn = false;
+    int gi = -1;                     // index among delta-net layers
+    int ai = -1;                     // index among attention layers (KV cache)
+    Mat DIa, UPa, DIf, UPf;          // mixers before the token mixer / the experts: [down | inject] x W, up x LR
+    Mat IN;                          // delta-net: [q|k|v | z | beta | alpha] x D; attention: [q/gate | k | v] x D
+    Mat OUT;                         // output projection
+    Mat IQK;                         // attention: indexer [q (IH x ID) | k (ID)] x D
+    Mat EG, EU, EDN;                 // experts: gate / up [NE x FE] x D, down [NE x D] x FE
+    Mat SGU, SDN;                    // shared expert: [gate | up] x D, down x FS
+    Mat PK, PV;                      // PLE layer: key [W] x D, value [D] x D
+    id<MTLBuffer> router;            // f32 [NE + 1][D]: expert router rows, then the shared expert's gate row
+    id<MTLBuffer> small;             // f32 parameters, element offsets below
+    size_t oNa = 0, oNf = 0, oConv = 0, oDt = 0, oA = 0, oSN = 0, oQN = 0, oKN = 0, oIQN = 0, oIKN = 0;
+    size_t oPk = 0, oPq = 0, oPc = 0, oPw = 0;
+    // draft (MTP) block only
+    Mat EH, hDI, hUP;                // [e | h] -> stream, and the mixer of its head
+    size_t oEN = 0, oHN = 0, oHeadN = 0;
+};
+
+}  // namespace
+
+// ====================================================================================================
+class EngineImpl final : public Engine {
+public:
+    EngineImpl(const GGUF & gguf, const EngineOptions & opt);
+    ~EngineImpl() override;
+
+    int n_vocab() const override { return hp.vocab; }
+    int max_ctx() const override { return opt.max_ctx; }
+    bool set_prompt(const std::vector<int32_t> & tokens, const std::function<bool(int, int)> & progress) override;
+    void append(int32_t token) override;
+    const float * logits() override { return (const float *) bLogits.contents + (size_t) curRow * hp.vocab; }
+    int n_ctx_used() const override { return (int) seq.size(); }
+    const std::vector<int32_t> & tokens() const override { return seq; }
+    void reset() override;
+    EngineTimings timings() const override { return tm; }
+
+private:
+    // ---- setup
+    void load_hparams(const GGUF & g);
+    void build_library();
+    void load_weights(const GGUF & g);
+    void alloc_state();
+    id<MTLBuffer> new_buf(size_t bytes, bool touch = false);
+    id<MTLComputePipelineState> pipe(const char * name, int fcB = -1, int fcMode = 0, int fcFmt = 0);
+    Mat load_mat(const std::vector<const GGTensor *> & ts, uint32_t K);
+    std::vector<bool> recurrent;
+    bool hasMtp = false;
+    std::vector<int32_t> routeEx;
+    std::map<int, std::vector<float>> routeRef;   // QW_ROUTE: expert choices of a reference dump, per layer
+
+    // ---- dispatch helpers
+    void begin();
+    void flush(bool wait);
+    template <typename T>
+    void enc_setup(const char * name, const T & args, std::initializer_list<B> bufs, id<MTLComputePipelineState> * out);
+    template <typename T>
+    void groups(const char * name, const T & args, std::initializer_list<B> bufs, size_t gx, size_t gy, size_t threads);
+    template <typename T>
+    void threads(const char * name, const T & args, std::initializer_list<B> bufs, size_t tx, size_t ty);
+    void gemm(const char * name, B bB, B bA, B bC, uint32_t N, uint32_t M, uint32_t K, uint32_t ldb, uint32_t ldc);
+    int directMax = 384;                // batches up to this size use the experts without converting them to FP16
+    int wideK = 2048;                   // generation mat-vec: rows at least this long use the one-unit-per-thread kernel
+    int rankMax = 2048;                 // generation: with this many blocks or more, rank only the candidates
+    int gcol = 8;                       // delta-net state columns per SIMD group (kernels.metal GCOL)
+    int mvr = 2;                        // weight rows per SIMD group of the generation mat-vec (kernels.metal MVR)
+    int fcB = -1, fcMode = 0, fcFmt = 0;   // function constants for the next dispatch
+    const char * tag = "";              // stage of the pass, for QW_SKIP=stage/kernel (timing experiments: skips those dispatches)
+    const char * skipKey = nullptr;
+    bool skipped(const char * name) {
+        if (!skipKey || !dec) return false;
+        char k[96];
+        snprintf(k, sizeof k, "%s/%s", tag, name);
+        return strcmp(k, skipKey) == 0;
+    }
+    void fc(int b, int mode = 0, int fmt = 0) { fcB = b; fcMode = mode; fcFmt = fmt; }
+
+    // ---- forward
+    void ensure_kv(int upto);
+    void embed_rows(const int32_t * toks, int n, float * dst);
+    void ple_rows(const int32_t * toks, int n, int pos0, float * dst);
+    int32_t tok_at(const int32_t * toks, int pos0, int p) const { return p >= pos0 ? toks[p - pos0] : p >= 0 ? seq[p] : -1; }
+    void fill_rope(float * r, int pos0, int n, int step);
+    void expand(const Mat & M, id<MTLBuffer> dst, size_t dstOff, uint32_t rFrom = 0, uint32_t rCount = 0, uint32_t dstRow0 = 0,
+                uint32_t blk = 0, uint32_t blkStride = 0);
+    B fp32(const Mat & M);
+    bool mixF32 = false;                // QW_MIX32=1: stream mixers in f32 (made no measurable difference)
+    B fp16(const Mat & M);              // the matrix as FP16 rows: itself, or expanded into the layer scratch
+    void mixer(const Mat & DI, const Mat & UP, B gamma, int N);
+    bool dec = false;                   // the pass in progress is a generation pass (mat-vec kernels, position rings)
+    int gdnPos = 0;                     // the delta-net states are those after this many tokens
+    int passR = 0, passTrue = 0;        // generation pass: replayed steps, certain tokens
+    void combine(int N);
+    void ple(const LayerW & L, const int32_t * toks, int N, int pos0);
+    void gdn_front(const LayerW & L, int N, int pos0, B P, uint32_t ldp, B CQ, B GB, uint32_t slot0, uint32_t mask);
+    void attention(const LayerW & L, int N, int pos0, int il, bool kvOnly = false);
+    void experts(const LayerW & L, int N, int il);
+    void forward(const int32_t * toks, int N, int pos0, bool wantLogits, bool decode, int nTrue, int snapN = 0);
+    int snapAt = 0;                     // batch: copy the delta-net states after this many tokens to bSnap (0 = no)
+    void layer(const LayerW & L, int il, const int32_t * toks, int N, int pos0);
+    int32_t mtp_run(const float * h, const int32_t * toks, int n, int pos0, bool full);
+    int32_t mtp_catch_up(const int32_t * next, bool full);
+    void settle();
+    // Prompt cache: the delta-net states cannot be rewound, so snapshots of the recurrent state are kept
+    // (the attention caches are indexed by position and stay valid below any position).
+    struct Checkpoint {
+        int pos = 0;
+        bool promptEnd = false;
+        std::vector<float> S, hist, ple, h, logits;
+    };
+    std::vector<Checkpoint> ckpts;
+    void save_checkpoint(bool promptEnd);
+    void make_checkpoint(int pos, const float * S, const float * h, const float * lg);
+    bool restore_checkpoint(int maxPos, bool needLogits = false);
+    id<MTLBuffer> bR;                   // the residual the layer code works on (trunk: bRes, draft block: bMRes)
+    // sequence state of the last pass: rows passPos .. passPos + passN - 1 were evaluated, row curRow is the
+    // last one that is part of the sequence; the rows after it are unverified drafts
+    int passPos = 0, passN = 0, curRow = 0;
+    int32_t passTok[BMAX] = {0, 0, 0, 0};
+    float passProb[BMAX] = {0, 0, 0, 0};
+    std::vector<float> hTail;           // residual streams after the rows of the last pass [BMAX][W]
+    int mtpPos = 0;                     // the draft block's cache holds the true inputs of positions < mtpPos
+    float draftMin = 0.5f, draftProb = 0;
+    // How often the k-th draft of a pass is accepted, relative to what the draft head's probabilities
+    // promised (the product of the probabilities of the drafts before it); learned while generating.
+    double drPred[BMAX] = {0, 0, 0, 0}, drAcc[BMAX] = {0, 0, 0, 0};
+    double drPredIn[BMAX] = {0, 0, 0, 0};          // same, for the drafts that went into a pass (their own probability included)
+    double emaMtpMs = 1.2;                         // time to compute one further draft
+    float draft_odds_in(int k) const { return (float) ((drAcc[k] + 4.0) / (drPredIn[k] + 4.0)); }
+    float passJoint[BMAX] = {0, 0, 0, 0};
+    // Cost model for drafting: a further draft costs draftCostMs (its own evaluation plus a row in the pass)
+    // and is worth it when its chance of being accepted exceeds that cost times the current rate of tokens
+    // per millisecond.
+    double draftCostMs = 2.5, emaPassMs = 12.0, emaYield = 1.5, lastPassMs = 0;
+    double emaRows[BMAX + 1] = {0, 0, 0, 0, 0};   // time of a pass with this many rows, drafting included
+    int nRows[BMAX + 1] = {0, 0, 0, 0, 0};
+    float draft_odds(int k) const { return (float) ((drAcc[k] + 4.0) / (drPred[k] + 4.0)); }
+    bool statOn = false;
+    std::vector<float> draftTmp;
+    Mat headDraft;
+    void mv(int Bn, int mode, const Mat & Wm, B x, uint32_t ldx, B y, uint32_t ldy, B aux, uint32_t rFrom = 0, uint32_t rCount = 0);
+    void mv(int Bn, int mode, const Mat & Wm, B x, uint32_t ldx, B y, uint32_t ldy) { mv(Bn, mode, Wm, x, ldx, y, ldy, B(bDummy)); }
+
+    // optional stage profiler (QW_PROF=1): forces a GPU sync after each stage
+    bool profOn = false;
+    double profT = 0;
+    std::map<std::string, double> profAcc;
+    void prof(const char * label) {
+        if (!profOn) return;
+        flush(true);
+        const double t = now_s();
+        profAcc[label] += t - profT;
+        profT = t;
+    }
+    void prof_report(const char * what, int n);
+
+    // optional dump of intermediate values (QW_DUMP=file), in the record format of ref/tools/ref_dump.cpp
+    FILE * dumpF = nullptr;
+    void dump(const char * name, int il, B b, size_t rowElems, size_t ld, int N, bool half);
+
+    // Residency set: without it macOS un-wires idle GPU buffers within a second or two and the next
+    // large batch pays hundreds of milliseconds to map the weights again.
+    id<MTLResidencySet> rset;
+    std::mutex rsetMu;
+    bool rsetDirty = false;
+    std::thread heartbeat;
+    std::atomic<bool> hbStop{false};
+    std::atomic<double> lastUse{0};
+    void rset_commit();
+    void drop_buf(id<MTLBuffer> b);
+    void touch_use() { lastUse.store(now_s()); }
+
+    EngineOptions opt;
+    HParams hp;
+    EngineTimings tm;
+    const GGTensor * tokEmbd = nullptr;
+    const GGTensor * pleEmbd = nullptr;
+    std::unique_ptr<GGUF> mtpFile;        // --mtp-model
+    std::unique_ptr<GGUF> shard2;         // second file of a split model
+    size_t fmtBytes[F_COUNT] = {};
+    long statPasses = 0, statDrafted = 0, statAccepted = 0;
+    long statDr[BMAX] = {0, 0, 0, 0}, statAc[BMAX] = {0, 0, 0, 0};
+
+    id<MTLDevice> dev;
+    id<MTLCommandQueue> queue;
+    id<MTLLibrary> lib;
+    std::map<std::string, id<MTLComputePipelineState>> pipes;
+    id<MTLCommandBuffer> cb;
+    id<MTLComputeCommandEncoder> enc;
+
+    // dimensions
+    uint32_t D = 0, W = 0, LR = 0, LIW = 0, DQ = 0, DKV = 0, GQK = 0, GV = 0, GC = 0, GIN = 0, AIN = 0, IQW = 0;
+    int nGdn = 0, nAttn = 0;
+
+    // weights
+    std::vector<LayerW> layers;
+    Mat head, hDI, hUP;              // output head and the final mixer
+    id<MTLBuffer> bHeadNorm;
+    id<MTLBuffer> bWf;               // FP16 scratch for the matrices of the layer being processed
+    size_t wfCur = 0, wfCap = 0;
+    id<MTLBuffer> bWeGU, bWeDN;      // FP16 scratch: experts [NE][gate FE | up FE][D] and [NE][D][FE]
+
+    // recurrent state
+    id<MTLBuffer> bS;                // delta-net states [nGdn][GVH][DS][DS] f32
+    id<MTLBuffer> bSnap;
+    id<MTLBuffer> bHist;             // raw q|k|v projections of the last positions [nGdn][HSLOTS][GC]
+    id<MTLBuffer> bPleHist;          // PLE conv inputs of the last positions [HSLOTS][W]
+    int kvCap = 0;
+    std::vector<id<MTLBuffer>> kvK, kvV, kvI, kvP;   // per attention layer: keys, values, raw indexer keys, pooled keys
+    id<MTLBuffer> bScore, bSelP;
+    std::vector<int32_t> seq;
+
+    // scratch
+    int NB_ = 0, maxSlots = 0;
+    bool pending = false;            // the last block output (bA, weights in bLI) is not in the residual yet
+    id<MTLBuffer> bRes, bXn, bXnF, bLoF, bInv, bLI, bLo, bG, bXh, bXf, bP, bCQ, bGB, bO, bOh, bA, bQG, bRope, bRopeP, bPI, bQI;
+    id<MTLBuffer> bRL, bHs, bActS, bYsh, bSelf, bCMax, bThr, bSlot, bWg, bIdx, bTile, bXs, bHe, bAe, bYe;
+    id<MTLBuffer> bCQr, bGBr;        // generation: delta-net inputs and gates of the last positions [nGdn][HSLOTS][..]
+    id<MTLBuffer> bMRes, bMHin, bMEmb, bMX, bDraft;   // draft block: residual, inputs h and e, [e | h] rows, draft logits
+    id<MTLBuffer> bTl, bSc;          // generation: logits of the chosen experts, attention scores [BMAX * NH][TOPP * KP + KP]
+    id<MTLBuffer> bLoD, bEx;         // generation: mixer low-rank values [BMAX][LIW] half, chosen experts [BMAX][NU]
+    id<MTLBuffer> bPleF, bPleE, bPKey, bPVal, bPG, bPN, bLogits, bDummy;
+};
+
+// ----------------------------------------------------------------------------------------------------
+id<MTLBuffer> EngineImpl::new_buf(size_t bytes, bool touch) {
+    bytes = (bytes + 16383) & ~(size_t) 16383;
+    id<MTLBuffer> b = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    if (!b) throw std::runtime_error("engine: failed to allocate a " + std::to_string(bytes >> 20) + " MiB Metal buffer");
+    if (rset) {
+        std::lock_guard<std::mutex> lk(rsetMu);
+        [rset addAllocation:b];
+        rsetDirty = true;
+    }
+    // fault the pages in from the CPU: first-touch faults taken by GPU writes are far slower
+    if (touch) {
+        char * p = (char *) b.contents;
+        const size_t chunk = 16u << 20, nch = (bytes + chunk - 1) / chunk;
+        dispatch_apply(nch, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+            memset(p + i * chunk, 0, std::min(chunk, bytes - i * chunk));
+        });
+    }
+    return b;
+}
+
+void EngineImpl::rset_commit() {
+    if (!rset) return;
+    std::lock_guard<std::mutex> lk(rsetMu);
+    if (rsetDirty) {
+        [rset commit];
+        [rset requestResidency];
+        rsetDirty = false;
+    }
+}
+
+void EngineImpl::drop_buf(id<MTLBuffer> b) {
+    if (!rset || !b) return;
+    std::lock_guard<std::mutex> lk(rsetMu);
+    [rset removeAllocation:b];
+    rsetDirty = true;
+}
+
+EngineImpl::~EngineImpl() {
+    hbStop.store(true);
+    if (heartbeat.joinable()) heartbeat.join();
+    if (rset) [rset endResidency];
+}
+
+id<MTLComputePipelineState> EngineImpl::pipe(const char * name, int b, int mode, int fmt) {
+    char key[96];
+    snprintf(key, sizeof key, "%s/%d/%d/%d", name, b, mode, fmt);
+    auto it = pipes.find(key);
+    if (it != pipes.end()) return it->second;
+    NSError * err = nil;
+    id<MTLFunction> fn;
+    if (b >= 0) {
+        MTLFunctionConstantValues * cv = [MTLFunctionConstantValues new];
+        const uint32_t vals[3] = {(uint32_t) b, (uint32_t) mode, (uint32_t) fmt};
+        for (int i = 0; i < 3; ++i) [cv setConstantValue:&vals[i] type:MTLDataTypeUInt atIndex:i];
+        fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name] constantValues:cv error:&err];
+    } else {
+        fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
+    }
+    if (!fn) throw std::runtime_error(std::string("engine: missing kernel ") + name);
+    id<MTLComputePipelineState> ps = [dev newComputePipelineStateWithFunction:fn error:&err];
+    if (!ps) throw std::runtime_error(std::string("engine: pipeline ") + name + ": " + err.localizedDescription.UTF8String);
+    pipes[key] = ps;
+    return ps;
+}
+
+void EngineImpl::begin() {
+    if (!cb) {
+        rset_commit();
+        cb = [queue commandBuffer];
+        enc = [cb computeCommandEncoder];
+    }
+}
+
+void EngineImpl::flush(bool wait) {
+    if (!cb) return;
+    [enc endEncoding];
+    [cb commit];
+    if (wait) {
+        [cb waitUntilCompleted];
+        if (cb.status == MTLCommandBufferStatusError) {
+            std::string msg = cb.error ? cb.error.localizedDescription.UTF8String : "unknown";
+            cb = nil; enc = nil;
+            throw std::runtime_error("engine: GPU command buffer failed: " + msg);
+        }
+    }
+    cb = nil;
+    enc = nil;
+}
+
+template <typename T>
+void EngineImpl::enc_setup(const char * name, const T & args, std::initializer_list<B> bufs, id<MTLComputePipelineState> * out) {
+    begin();
+    id<MTLComputePipelineState> ps = pipe(name, fcB, fcMode, fcFmt);
+    fcB = -1; fcMode = 0; fcFmt = 0;
+    [enc setComputePipelineState:ps];
+    [enc setBytes:&args length:sizeof(T) atIndex:0];
+    int i = 1;
+    for (const B & b : bufs) [enc setBuffer:b.buf offset:b.off atIndex:i++];
+    *out = ps;
+}
+
+template <typename T>
+void EngineImpl::groups(const char * name, const T & args, std::initializer_list<B> bufs, size_t gx, size_t gy, size_t nthreads) {
+    if (gx == 0 || gy == 0 || skipped(name)) { fcB = -1; return; }
+    id<MTLComputePipelineState> ps;
+    enc_setup(name, args, bufs, &ps);
+    [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(nthreads, 1, 1)];
+}
+
+template <typename T>
+void EngineImpl::threads(const char * name, const T & args, std::initializer_list<B> bufs, size_t tx, size_t ty) {
+    if (tx == 0 || ty == 0 || skipped(name)) { fcB = -1; return; }
+    id<MTLComputePipelineState> ps;
+    enc_setup(name, args, bufs, &ps);
+    const size_t w = ps.threadExecutionWidth;
+    const size_t h = std::max<size_t>(1, ps.maxTotalThreadsPerThreadgroup / w);
+    [enc dispatchThreads:MTLSizeMake(tx, ty, 1) threadsPerThreadgroup:MTLSizeMake(std::min(w, tx), std::min(h, ty), 1)];
+}
+
+void EngineImpl::gemm(const char * name, B bB, B bA, B bC, uint32_t N, uint32_t M, uint32_t K, uint32_t ldb, uint32_t ldc) {
+    GemmArgs a{N, M, K, ldb, ldc, 0, 0, 0};
+    groups(name, a, {bB, bA, bC}, (M + 63) / 64, (N + 63) / 64, 128);
+}
+
+
+void EngineImpl::load_hparams(const GGUF & g) {
+    const std::string arch = g.str("general.architecture");
+    if (arch != "qwen4exp") throw std::runtime_error("engine: unsupported architecture " + arch);
+    auto key = [&](const char * k) { return arch + "." + k; };
+    hp.D = (int) g.u64(key("embedding_length"));
+    hp.HC = (int) g.u64(key("hyper_connection.count"));
+    hp.LR = (int) g.u64(key("hyper_connection.low_rank"));
+    hp.NH = (int) g.u64(key("attention.head_count"));
+    hp.NKV = (int) g.u64(key("attention.head_count_kv"));
+    hp.DH = (int) g.u64(key("attention.key_length"));
+    hp.GKH = (int) g.u64(key("ssm.group_count"));
+    hp.GVH = (int) g.u64(key("ssm.time_step_rank"));
+    hp.DS = (int) g.u64(key("ssm.state_size"));
+    hp.NCONV = (int) g.u64(key("ssm.conv_kernel"));
+    hp.NE = (int) g.u64(key("expert_count"));
+    hp.NU = (int) g.u64(key("expert_used_count"));
+    hp.FE = (int) g.u64(key("expert_feed_forward_length"));
+    hp.FS = (int) g.u64(key("expert_shared_feed_forward_length"));
+    hp.IH = (int) g.u64(key("attention.indexer.head_count"));
+    hp.ID = (int) g.u64(key("attention.indexer.key_length"));
+    hp.ropeDims = (int) g.u64(key("rope.dimension_count"));
+    hp.ropeBase = (float) g.f64(key("rope.freq_base"));
+    hp.eps = (float) g.f64(key("attention.layer_norm_rms_epsilon"));
+    const int nextn = (int) g.u64(key("nextn_predict_layers"), 0);
+    const int nBlocks = (int) g.u64(key("block_count"));
+    hp.nLayers = nBlocks - nextn;
+    hp.vocab = (int) g.get("token_embd.weight").dims[1];
+
+    const std::vector<int64_t> rec = g.int_array(key("attention.recurrent_layers"));
+    const std::vector<int64_t> cr = g.int_array(key("attention.compress_ratios"));
+    if ((int) rec.size() < nBlocks || (int) cr.size() < nBlocks) throw std::runtime_error("engine: bad per-layer metadata");
+    recurrent.assign(rec.begin(), rec.end());
+    hp.KP = 0;
+    for (int il = 0; il < nBlocks; ++il) {
+        if (rec[il]) continue;
+        if (hp.KP == 0) hp.KP = (int) cr[il];
+        if (cr[il] != hp.KP) throw std::runtime_error("engine: attention layers with different compress ratios are not supported");
+    }
+    const int topk = (int) g.u64(key("attention.indexer.top_k"));
+    if (hp.KP < 2 || topk % hp.KP) throw std::runtime_error("engine: unsupported indexer configuration");
+    hp.TOPP = topk / hp.KP;
+
+    const std::vector<int64_t> pl = g.int_array(key("ple.layers"));
+    if (pl.size() != 1) throw std::runtime_error("engine: expected one PLE layer");
+    hp.pleLayer = (int) pl[0];
+    hp.pleGram = (int) g.u64(key("ple.ngram_size"));
+    hp.plePer = (int) g.u64(key("ple.heads_per_ngram"));
+    hp.pleHeads = (hp.pleGram - 1) * hp.plePer;
+    hp.pleDim = (int) g.u64(key("embedding_length_per_layer_input"));
+    hp.pleKern = (int) g.u64(key("ple.conv_kernel"));
+    hp.pleEos = (int64_t) g.u64(key("ple.eos_token_id"));
+    for (int64_t v : g.int_array(key("ple.layer_multipliers"))) hp.pleMul.push_back((uint64_t) v);
+    for (int64_t v : g.int_array(key("ple.head_offsets"))) hp.pleOff.push_back((uint64_t) v);
+    for (int64_t v : g.int_array(key("ple.head_vocab_sizes"))) hp.pleVoc.push_back((uint64_t) v);
+
+    if (hp.D != 2048 || hp.HC != 4 || hp.LR != 256 || hp.NH != 16 || hp.NKV != 2 || hp.DH != 256 || hp.GKH != 16 || hp.GVH != 32 ||
+        hp.DS != 128 || hp.NCONV != 4 || hp.NE != 256 || hp.NU != 8 || hp.FE != 512 || hp.FS != 512 || hp.IH != 4 || hp.ID != 128 ||
+        hp.ropeDims != 64 || nextn > 1 || hp.pleHeads * hp.pleDim != hp.D || hp.pleGram < 2 || hp.pleGram > 4 ||
+        (int) hp.pleMul.size() < hp.pleGram || (int) hp.pleOff.size() < hp.pleHeads || (int) hp.pleVoc.size() < hp.pleHeads ||
+        (hp.pleKern - 1) * hp.pleGram + 8 + BMAX > PSLOTS || hp.pleLayer < 0 || hp.pleLayer >= hp.nLayers ||
+        (int) g.u64(key("ssm.inner_size")) != hp.GVH * hp.DS || g.u64(key("attention.value_length")) != (uint64_t) hp.DH) {
+        throw std::runtime_error("engine: this build is specialised for Qwen4-35B-A3B; unexpected model dimensions");
+    }
+    hasMtp = nextn == 1;
+    // the draft block can come from its own file (the same block, usually at another bit width)
+    if (!opt.mtp_model.empty()) {
+        mtpFile = std::make_unique<GGUF>(opt.mtp_model);
+        if (!mtpFile->find("blk." + std::to_string(hp.nLayers) + ".nextn.eh_proj.weight"))
+            throw std::runtime_error("engine: " + opt.mtp_model + " holds no draft block for this model");
+        hasMtp = true;
+    }
+    D = hp.D; W = hp.HC * hp.D; LR = hp.LR; LIW = hp.LR + hp.HC;
+    DQ = hp.NH * hp.DH; DKV = hp.NKV * hp.DH;
+    GQK = hp.GKH * hp.DS; GV = hp.GVH * hp.DS; GC = 2 * GQK + GV;
+    GIN = GC + GV + 2 * hp.GVH;
+    AIN = 2 * DQ + 2 * DKV;
+    IQW = (hp.IH + 1) * hp.ID;
+}
+
+void EngineImpl::build_library() {
+    NSString * src = [[NSString alloc] initWithBytes:kernels_metal_src length:kernels_metal_src_len encoding:NSUTF8StringEncoding];
+    MTLCompileOptions * o = [MTLCompileOptions new];
+    o.languageVersion = MTLLanguageVersion4_0;
+    // Strict math: every specialisation of a kernel then computes a row with the same operations, so a pass
+    // with drafted rows gives bit-identical results to passes without, and the output does not depend on
+    // the draft setting.  It costs nothing measurable.
+    if (!getenv("QW_FASTMATH")) o.mathMode = MTLMathModeSafe;
+    o.preprocessorMacros = @{
+        @"D": @(hp.D), @"HC": @(hp.HC), @"LR": @(hp.LR), @"NH": @(hp.NH), @"NKV": @(hp.NKV), @"DH": @(hp.DH), @"GKH": @(hp.GKH),
+        @"GVH": @(hp.GVH), @"DS": @(hp.DS), @"NCONV": @(hp.NCONV), @"NE": @(hp.NE), @"NU": @(hp.NU), @"FE": @(hp.FE),
+        @"IH": @(hp.IH), @"ID": @(hp.ID), @"KP": @(hp.KP), @"TOPP": @(hp.TOPP), @"PLEK": @(hp.pleKern), @"PLED": @(hp.pleGram),
+        @"GCOL": @(gcol), @"MVR": @(mvr), @"MV_HALF": @(getenv("QW_MV_HALF") ? 1 : 0),
+    };
+    NSError * err = nil;
+    lib = [dev newLibraryWithSource:src options:o error:&err];
+    if (!lib) throw std::runtime_error(std::string("engine: kernel compilation failed: ") + err.localizedDescription.UTF8String);
+}
+
+// ----------------------------------------------------------------------------------------------------
+// Load the rows of several tensors (all K wide) as one matrix; adjacent tensors of one format share a segment.
+// A 3-D tensor (experts) is the rows of all its slices.
+Mat EngineImpl::load_mat(const std::vector<const GGTensor *> & ts, uint32_t K) {
+    Mat M;
+    M.K = K;
+    struct Part { const GGTensor * t; int fmt; size_t off; size_t rows; };
+    std::vector<Part> parts;
+    size_t off = 0;
+    for (const GGTensor * t : ts) {
+        if (t->dims.size() < 2 || t->dims.size() > 3 || t->dims[0] != K || K % 256)
+            throw std::runtime_error("engine: unexpected shape for tensor " + t->name);
+        const uint32_t rows = (uint32_t) (t->dims[1] * (t->dims.size() == 3 ? t->dims[2] : 1));
+        const int fmt = native_fmt(t->type, K, false);
+        if (M.segs.empty() || M.segs.back().fmt != fmt) {
+            off = (off + 15) & ~(size_t) 15;
+            Seg sg;
+            sg.fmt = fmt; sg.row0 = M.rows; sg.off = off;
+            M.segs.push_back(sg);
+        }
+        M.segs.back().rows += rows;
+        parts.push_back({t, fmt, off, rows});
+        off += (size_t) rows * fmt_row_bytes(fmt, K);
+        fmtBytes[fmt] += (size_t) rows * fmt_row_bytes(fmt, K);
+        M.rows += rows;
+    }
+    M.buf = new_buf(off + 65536);
+    uint8_t * base = (uint8_t *) M.buf.contents;
+    for (const Part & pt : parts) {
+        const size_t rows = pt.rows, rowB = fmt_row_bytes(pt.fmt, K), per = 64;
+        const uint8_t * src = pt.t->data;
+        const uint32_t type = pt.t->type;
+        const int fmt = pt.fmt;
+        uint8_t * dst = base + pt.off;
+        dispatch_apply((rows + per - 1) / per, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t ci) {
+            std::vector<float> tmp(K);
+            for (size_t r = ci * per; r < std::min(rows, (ci + 1) * per); ++r) encode_row(type, src, r, K, fmt, dst + r * rowB, tmp.data());
+        });
+    }
+    return M;
+}
+
+void EngineImpl::load_weights(const GGUF & g) {
+    const double t0 = now_s();
+    // f32 parameters of any float type
+    const GGUF * from = &g;              // the file the tensors of the current block are read from
+    auto copy_f = [&](const std::string & name, float * dst, size_t n) {
+        const GGTensor & t = from->get(name);
+        if ((t.type != GG_F32 && t.type != GG_F16 && t.type != GG_BF16) || t.nelements() != n)
+            throw std::runtime_error("engine: unexpected type/shape for tensor " + t.name);
+        dequant_range(t.type, t.data, 0, n, dst);
+    };
+    auto check = [&](const Mat & M, uint32_t rows, const std::string & what) {
+        if (M.rows != rows) throw std::runtime_error("engine: unexpected shape for " + what);
+    };
+
+    tokEmbd = &g.get("token_embd.weight");
+    if (tokEmbd->dims.size() != 2 || tokEmbd->dims[0] != D || !dequant_supported(tokEmbd->type))
+        throw std::runtime_error("engine: unsupported token embedding tensor");
+
+    // the n-gram embedding table is in the second file of a split model
+    pleEmbd = g.find("per_layer_token_embd.weight");
+    if (!pleEmbd) {
+        std::string p2 = g.path();
+        const size_t at = p2.find("-00001-of-");
+        if (at == std::string::npos) throw std::runtime_error("engine: the model file has no per_layer_token_embd tensor");
+        p2.replace(at, 10, "-00002-of-");
+        shard2 = std::make_unique<GGUF>(p2);
+        pleEmbd = &shard2->get("per_layer_token_embd.weight");
+    }
+    uint64_t pleRows = 0;
+    for (int h = 0; h < hp.pleHeads; ++h) pleRows = std::max(pleRows, hp.pleOff[h] + hp.pleVoc[h]);
+    if (pleEmbd->dims.size() != 2 || pleEmbd->dims[0] != (uint64_t) hp.pleDim || pleEmbd->dims[1] < pleRows || !dequant_supported(pleEmbd->type))
+        throw std::runtime_error("engine: unsupported per_layer_token_embd tensor");
+
+    head = load_mat({&g.get("output.weight")}, D);
+    check(head, hp.vocab, "output.weight");
+    hDI = load_mat({&g.get("output_hc_down.weight")}, W);
+    hUP = load_mat({&g.get("output_hc_up.weight")}, LR);
+    check(hDI, LR, "output_hc_down.weight");
+    check(hUP, W, "output_hc_up.weight");
+    bHeadNorm = new_buf(W * 4);
+    copy_f("output_hc_norm.weight", (float *) bHeadNorm.contents, W);
+
+    layers.resize(hp.nLayers + (hasMtp ? 1 : 0));
+    nGdn = nAttn = 0;
+    headDraft = head;
+    if (hasMtp && opt.draft > 0 && !getenv("QW_DRAFT_HEAD8")) {
+        // Drafts are verified by the full head, so the draft head can be a 4-bit copy: half the bytes to read
+        // per draft, and the head is the largest matrix of the model.
+        const GGTensor * t = &g.get("output.weight");
+        headDraft = Mat();
+        headDraft.K = D; headDraft.rows = hp.vocab;
+        Seg sg;
+        sg.fmt = F_N4; sg.rows = hp.vocab;
+        headDraft.segs.push_back(sg);
+        const size_t rowB = fmt_row_bytes(F_N4, D), rows = hp.vocab, per = 64;
+        headDraft.buf = new_buf(rows * rowB + 65536);
+        uint8_t * dst = (uint8_t *) headDraft.buf.contents;
+        const uint8_t * src = t->data;
+        const uint32_t type = t->type, K = D;
+        dispatch_apply((rows + per - 1) / per, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t ci) {
+            std::vector<float> tmp(K);
+            for (size_t r = ci * per; r < std::min(rows, (ci + 1) * per); ++r) {
+                dequant_range(type, src, r * K, (r + 1) * K, tmp.data());
+                encode_f32(tmp.data(), K, F_N4, dst + r * rowB);
+            }
+        });
+    }
+    const uint32_t FE = hp.FE, FS = hp.FS, NE = hp.NE;
+    for (int il = 0; il < (int) layers.size(); ++il) {
+        LayerW & L = layers[il];
+        const bool mtp = il == hp.nLayers;
+        L.attn = mtp || !recurrent[il];
+        from = mtp && mtpFile ? mtpFile.get() : &g;
+        const std::string p = "blk." + std::to_string(il) + ".";
+        auto T = [&](const char * n) { return &from->get(p + n); };
+        const bool ple = il == hp.pleLayer;
+        L.small = new_buf((2 * W + GC * hp.NCONV + 2 * hp.GVH + hp.DS + 2 * hp.DH + 2 * hp.ID + (ple ? 3 * W + W * hp.pleKern : 0) +
+                           (mtp ? D + 2 * W : 0)) * 4);
+        float * sm = (float *) L.small.contents;
+        size_t so = 0;
+        L.oNa = so; so += W; L.oNf = so; so += W;
+        copy_f(p + "hc_attn_norm.weight", sm + L.oNa, W);
+        copy_f(p + "hc_ffn_norm.weight", sm + L.oNf, W);
+        L.DIa = load_mat({T("hc_attn_down_inject.weight")}, W);
+        L.UPa = load_mat({T("hc_attn_up.weight")}, LR);
+        L.DIf = load_mat({T("hc_ffn_down_inject.weight")}, W);
+        L.UPf = load_mat({T("hc_ffn_up.weight")}, LR);
+        check(L.DIa, LIW, p + "hc_attn_down_inject.weight");
+        check(L.DIf, LIW, p + "hc_ffn_down_inject.weight");
+        check(L.UPa, W, p + "hc_attn_up.weight");
+        check(L.UPf, W, p + "hc_ffn_up.weight");
+        if (!L.attn) {
+            L.gi = nGdn++;
+            L.IN = load_mat({T("attn_qkv_gate.weight"), T("ssm_beta_alpha.weight")}, D);
+            check(L.IN, GIN, p + "attn_qkv_gate/ssm_beta_alpha");
+            L.OUT = load_mat({T("ssm_out.weight")}, GV);
+            check(L.OUT, D, p + "ssm_out.weight");
+            L.oConv = so; so += GC * hp.NCONV;
+            L.oDt = so; so += hp.GVH; L.oA = so; so += hp.GVH; L.oSN = so; so += hp.DS;
+            const GGTensor & tc = g.get(p + "ssm_conv1d.weight");
+            if (tc.dims.size() != 2 || tc.dims[0] != (uint64_t) hp.NCONV || tc.dims[1] != GC)
+                throw std::runtime_error("engine: unexpected shape for " + tc.name);
+            copy_f(p + "ssm_conv1d.weight", sm + L.oConv, (size_t) GC * hp.NCONV);
+            copy_f(p + "ssm_dt.bias", sm + L.oDt, hp.GVH);
+            copy_f(p + "ssm_a", sm + L.oA, hp.GVH);
+            copy_f(p + "ssm_norm.weight", sm + L.oSN, hp.DS);
+        } else {
+            L.ai = nAttn++;
+            L.IN = load_mat({T("attn_q.weight"), T("attn_k.weight"), T("attn_v.weight")}, D);
+            check(L.IN, AIN, p + "attn_q/attn_k/attn_v");
+            L.OUT = load_mat({T("attn_output.weight")}, DQ);
+            check(L.OUT, D, p + "attn_output.weight");
+            L.IQK = load_mat({T("indexer.q_proj.weight"), T("indexer.k_proj.weight")}, D);
+            check(L.IQK, IQW, p + "indexer.q_proj/k_proj");
+            L.oQN = so; so += hp.DH; L.oKN = so; so += hp.DH; L.oIQN = so; so += hp.ID; L.oIKN = so; so += hp.ID;
+            copy_f(p + "attn_q_norm.weight", sm + L.oQN, hp.DH);
+            copy_f(p + "attn_k_norm.weight", sm + L.oKN, hp.DH);
+            copy_f(p + "indexer.q_norm.weight", sm + L.oIQN, hp.ID);
+            copy_f(p + "indexer.k_norm.weight", sm + L.oIKN, hp.ID);
+        }
+        if (mtp) {
+            L.EH = load_mat({T("nextn.eh_proj.weight")}, 2 * D);
+            L.hDI = load_mat({T("nextn.hc_head_down.weight")}, W);
+            L.hUP = load_mat({T("nextn.hc_head_up.weight")}, LR);
+            check(L.EH, D, p + "nextn.eh_proj.weight");
+            check(L.hDI, LR, p + "nextn.hc_head_down.weight");
+            check(L.hUP, W, p + "nextn.hc_head_up.weight");
+            L.oEN = so; so += D; L.oHN = so; so += W; L.oHeadN = so; so += W;
+            copy_f(p + "nextn.enorm.weight", sm + L.oEN, D);
+            copy_f(p + "nextn.hnorm.weight", sm + L.oHN, W);
+            copy_f(p + "nextn.hc_head_norm.weight", sm + L.oHeadN, W);
+        }
+        if (ple) {
+            L.PK = load_mat({T("ple_key.weight")}, D);
+            L.PV = load_mat({T("ple_value.weight")}, D);
+            check(L.PK, W, p + "ple_key.weight");
+            check(L.PV, D, p + "ple_value.weight");
+            L.oPk = so; so += W; L.oPq = so; so += W; L.oPc = so; so += W; L.oPw = so; so += W * hp.pleKern;
+            copy_f(p + "ple_norm_key.weight", sm + L.oPk, W);
+            copy_f(p + "ple_norm_query.weight", sm + L.oPq, W);
+            copy_f(p + "ple_norm_conv.weight", sm + L.oPc, W);
+            const GGTensor & tc = g.get(p + "ple_conv1d.weight");
+            if (tc.dims.size() != 2 || tc.dims[0] != (uint64_t) hp.pleKern || tc.dims[1] != W)
+                throw std::runtime_error("engine: unexpected shape for " + tc.name);
+            copy_f(p + "ple_conv1d.weight", sm + L.oPw, (size_t) W * hp.pleKern);
+        }
+        // experts
+        L.EG = load_mat({T("ffn_gate_exps.weight")}, D);
+        L.EU = load_mat({T("ffn_up_exps.weight")}, D);
+        L.EDN = load_mat({T("ffn_down_exps.weight")}, FE);
+        check(L.EG, NE * FE, p + "ffn_gate_exps.weight");
+        check(L.EU, NE * FE, p + "ffn_up_exps.weight");
+        check(L.EDN, NE * D, p + "ffn_down_exps.weight");
+        L.SGU = load_mat({T("ffn_gate_shexp.weight"), T("ffn_up_shexp.weight")}, D);
+        L.SDN = load_mat({T("ffn_down_shexp.weight")}, FS);
+        check(L.SGU, 2 * FS, p + "ffn_gate_shexp/ffn_up_shexp");
+        check(L.SDN, D, p + "ffn_down_shexp.weight");
+        L.router = new_buf((size_t) (NE + 1) * D * 4);
+        const GGTensor & tr = g.get(p + "ffn_gate_inp.weight");
+        if (tr.dims.size() != 2 || tr.dims[0] != D || tr.dims[1] != NE) throw std::runtime_error("engine: unexpected shape for " + tr.name);
+        copy_f(p + "ffn_gate_inp.weight", (float *) L.router.contents, (size_t) NE * D);
+        copy_f(p + "ffn_gate_inp_shexp.weight", (float *) L.router.contents + (size_t) NE * D, D);
+    }
+
+    wfCap = (size_t) 160 << 20;
+    bWf = new_buf(wfCap, true);
+    bWeGU = new_buf((size_t) NE * 2 * FE * D * 2 + 65536, true);
+    bWeDN = new_buf((size_t) NE * D * FE * 2 + 65536, true);
+    if (opt.verbose) {
+        fprintf(stderr, "engine: weights loaded in %.2fs:", now_s() - t0);
+        for (int f = 0; f < F_COUNT; ++f)
+            if (fmtBytes[f]) fprintf(stderr, " %s %.2f GB;", fmt_name(f), (double) fmtBytes[f] / 1e9);
+        fprintf(stderr, "\n");
+    }
+}
+
+void EngineImpl::alloc_state() {
+    NB_ = std::max(64, opt.batch);
+    const size_t N = NB_;
+    maxSlots = (int) ((N * hp.NU + (size_t) hp.NE * (TILE - 1) + TILE - 1) / TILE * TILE);
+    const size_t SL = maxSlots;
+    bS = new_buf((size_t) nGdn * GV * hp.DS * 4, true);
+    bSnap = new_buf((size_t) nGdn * GV * hp.DS * 4, true);
+    bHist = new_buf((size_t) nGdn * HSLOTS * GC * 4, true);
+    bPleHist = new_buf((size_t) PSLOTS * W * 4, true);
+    bCQr = new_buf((size_t) nGdn * HSLOTS * GC * 4, true);
+    bGBr = new_buf((size_t) nGdn * HSLOTS * 2 * hp.GVH * 4, true);
+    bLoD = new_buf((size_t) (BMAX + 1) * LIW * 2, true);
+    bEx = new_buf((size_t) (BMAX + 1) * hp.NU * 4, true);
+    bTl = new_buf((size_t) (BMAX + 1) * hp.NU * 4, true);
+    bSc = new_buf((size_t) (BMAX + 1) * hp.NH * (hp.TOPP * hp.KP + hp.KP + 4) * 4, true);
+    bMRes = new_buf((size_t) (BMAX + 1) * W * 4, true);
+    bMHin = new_buf((size_t) (BMAX + 1) * W * 4, true);
+    bMEmb = new_buf((size_t) (BMAX + 1) * D * 4, true);
+    bMX = new_buf((size_t) (BMAX + 1) * hp.HC * 2 * D * 2, true);
+    bDraft = new_buf((size_t) hp.vocab * 4, true);
+    hTail.assign((size_t) BMAX * W, 0.0f);
+    kvK.resize(nAttn); kvV.resize(nAttn); kvI.resize(nAttn); kvP.resize(nAttn);
+
+    bRes = new_buf(N * W * 4, true);
+    bR = bRes;
+    bXn = new_buf(N * W * 2, true);
+    bInv = new_buf(N * hp.HC * 4, true);
+    bXnF = new_buf(N * W * 4, true);
+    bLoF = new_buf(N * LR * 4, true);
+    bLI = new_buf(N * LIW * 4, true);
+    bLo = new_buf(N * LR * 2, true);
+    bG = new_buf(N * W * 4, true);
+    bXh = new_buf(N * D * 2, true);
+    bXf = new_buf(N * D * 4, true);
+    bP = new_buf(N * std::max(GIN, AIN) * 4, true);
+    bCQ = new_buf(N * GC * 4, true);
+    bGB = new_buf(N * 2 * hp.GVH * 4, true);
+    bO = new_buf(N * GV * 4, true);
+    bOh = new_buf(N * std::max(DQ, GV) * 2, true);
+    bA = new_buf(N * D * 4, true);
+    bQG = new_buf(N * DQ * 2, true);
+    bRope = new_buf(N * 64 * 4, true);
+    bRopeP = new_buf((N / hp.KP + 2) * 64 * 4, true);
+    bPI = new_buf(N * IQW * 4, true);
+    bQI = new_buf(N * hp.IH * hp.ID * 4, true);
+    bSelP = new_buf(N * hp.TOPP * 4, true);
+    bRL = new_buf(N * (hp.NE + 1) * 4, true);
+    bHs = new_buf(N * 2 * hp.FS * 4, true);
+    bActS = new_buf(N * hp.FS * 2, true);
+    bYsh = new_buf(N * D * 4, true);
+    bSlot = new_buf(N * hp.NU * 4, true);
+    bWg = new_buf(N * (hp.NU + 4) * 4, true);
+    bIdx = new_buf(SL * 4, true);
+    bTile = new_buf((SL / TILE + (size_t) hp.NE + N * hp.NU) * 4 * 4, true);
+    bSelf = new_buf(SL * 4, true);
+    bCMax = new_buf((size_t) BMAX * 4096 * 4);
+    bThr = new_buf(BMAX * 4);
+    bXs = new_buf(SL * D * 2, true);
+    bHe = new_buf(SL * 2 * hp.FE * 4, true);
+    bAe = new_buf(SL * hp.FE * 2, true);
+    bYe = new_buf(SL * D * 4, true);
+    bPleF = new_buf(N * D * 4, true);
+    bPleE = new_buf(N * D * 2, true);
+    bPKey = new_buf(N * W * 4, true);
+    bPVal = new_buf(N * D * 4, true);
+    bPG = new_buf(N * hp.HC * 4, true);
+    bPN = new_buf(N * W * 4, true);
+    bLogits = new_buf((size_t) BMAX * hp.vocab * 4, true);
+    bDummy = new_buf(65536, true);
+    reset();
+}
+
+void EngineImpl::reset() {
+    flush(true);
+    ckpts.clear();
+    seq.clear();
+    pending = false;
+    gdnPos = 0;
+    mtpPos = 0;
+    passPos = 0; passN = 0; curRow = 0;
+    std::fill(hTail.begin(), hTail.end(), 0.0f);
+    memset(bS.contents, 0, bS.length);
+    memset(bHist.contents, 0, bHist.length);
+    memset(bPleHist.contents, 0, bPleHist.length);
+}
+
+void EngineImpl::ensure_kv(int upto) {
+    if (upto <= kvCap) return;
+    int cap = std::max(kvCap, 8192);
+    while (cap < upto + 256) cap *= 2;
+    flush(true);
+    const size_t KP = hp.KP, ID = hp.ID;
+    for (int v = 0; v < nAttn; ++v) {
+        id<MTLBuffer> k = new_buf((size_t) cap * DKV * 2, true), vv = new_buf((size_t) cap * DKV * 2, true);
+        id<MTLBuffer> ki = new_buf((size_t) cap * ID * 4, true), kp = new_buf((size_t) cap / KP * ID * 4, true);
+        if (kvCap > 0) {
+            memcpy(k.contents, kvK[v].contents, (size_t) kvCap * DKV * 2);
+            memcpy(vv.contents, kvV[v].contents, (size_t) kvCap * DKV * 2);
+            memcpy(ki.contents, kvI[v].contents, (size_t) kvCap * ID * 4);
+            memcpy(kp.contents, kvP[v].contents, (size_t) kvCap / KP * ID * 4);
+        }
+        drop_buf(kvK[v]); drop_buf(kvV[v]); drop_buf(kvI[v]); drop_buf(kvP[v]);
+        kvK[v] = k; kvV[v] = vv; kvI[v] = ki; kvP[v] = kp;
+    }
+    kvCap = cap;
+}
+
+// ----------------------------------------------------------------------------------------------------
+// small host-side helpers
+// ----------------------------------------------------------------------------------------------------
+void EngineImpl::embed_rows(const int32_t * toks, int n, float * dst) {
+    const uint8_t * base = tokEmbd->data;
+    const uint32_t type = tokEmbd->type;
+    const uint32_t d = D;
+    const int vocab = hp.vocab;
+    dispatch_apply(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+        const int32_t t = toks[i];
+        if (t < 0 || t >= vocab) { memset(dst + i * d, 0, d * 4); return; }
+        dequant_range(type, base, (size_t) t * d, (size_t) (t + 1) * d, dst + i * d);
+    });
+}
+
+// n-gram hash embeddings: for every token, pleHeads table rows chosen by hashes of the token and its
+// predecessors (2-grams for the first plePer heads, 3-grams for the next, ..), concatenated
+void EngineImpl::ple_rows(const int32_t * toks, int n, int pos0, float * dst) {
+    const uint8_t * base = pleEmbd->data;
+    const uint32_t type = pleEmbd->type;
+    const size_t pd = hp.pleDim;
+    const HParams * h = &hp;
+    dispatch_apply(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+        int64_t ctx[4];
+        ctx[0] = toks[i];
+        bool cut = false;
+        for (int s = 1; s < h->pleGram; ++s) {
+            // an end-of-sequence token or the sequence start cuts the context: it and everything older read as EOS
+            const int64_t t = cut ? -1 : tok_at(toks, pos0, pos0 + (int) i - s);
+            cut = cut || t < 0 || t == h->pleEos;
+            ctx[s] = cut ? h->pleEos : t;
+        }
+        for (int g = 2; g <= h->pleGram; ++g) {
+            uint64_t mixed = (uint64_t) ctx[0] * h->pleMul[0];
+            for (int j = 1; j < g; ++j) mixed ^= (uint64_t) ctx[j] * h->pleMul[j];
+            for (int k = 0; k < h->plePer; ++k) {
+                const int hi = (g - 2) * h->plePer + k;
+                const size_t row = (size_t) (mixed % h->pleVoc[hi] + h->pleOff[hi]);
+                dequant_range(type, base, row * pd, (row + 1) * pd, dst + (i * h->pleHeads + hi) * pd);
+            }
+        }
+    });
+}
+
+// rotary table: 32 x (cos, sin) for positions pos0, pos0 + step, ..
+void EngineImpl::fill_rope(float * r, int pos0, int n, int step) {
+    const int half = hp.ropeDims / 2;
+    double freq[64];
+    for (int i = 0; i < half; ++i) freq[i] = pow((double) hp.ropeBase, -(double) i / half);
+    for (int t = 0; t < n; ++t)
+        for (int i = 0; i < half; ++i) {
+            const double th = (double) (pos0 + (double) t * step) * freq[i];
+            r[(size_t) t * 2 * half + 2 * i] = (float) cos(th);
+            r[(size_t) t * 2 * half + 2 * i + 1] = (float) sin(th);
+        }
+}
+
+// rows [rFrom, rFrom + rCount) of a matrix -> FP16 rows of dst.  Source row rFrom + i goes to row
+// dstRow0 + (i / blk) * blkStride + i % blk (blk = 0: dstRow0 + i).
+void EngineImpl::expand(const Mat & M, id<MTLBuffer> dst, size_t dstOff, uint32_t rFrom, uint32_t rCount, uint32_t dstRow0,
+                        uint32_t blk, uint32_t blkStride) {
+    if (rCount == 0) rCount = M.rows - rFrom;
+    for (const Seg & sg : M.segs) {
+        const uint32_t lo = std::max(sg.row0, rFrom), hi = std::min(sg.row0 + sg.rows, rFrom + rCount);
+        if (lo >= hi) continue;
+        XArgs a{hi - lo, M.K, dstRow0 + (lo - rFrom), hi - lo, 0, 0, 0, 0};
+        if (blk) {
+            if ((lo - rFrom) % blk) throw std::runtime_error("engine: expand: segment is not aligned to blocks");
+            a.dstRow0 = dstRow0 + (lo - rFrom) / blk * blkStride;
+            a.blk = blk; a.blkStride = blkStride;
+        }
+        fc(0, 0, sg.fmt);
+        threads("k_expand", a, {B(M.buf, sg.off + (size_t) (lo - sg.row0) * fmt_row_bytes(sg.fmt, M.K)), B(dst, dstOff)}, M.K / 32, hi - lo);
+    }
+}
+
+// the matrix as f32 rows in the layer scratch
+B EngineImpl::fp32(const Mat & M) {
+    const size_t off = wfCur, bytes = ((size_t) M.rows * M.K * 4 + 63) & ~(size_t) 63;
+    if (off + bytes > wfCap) throw std::runtime_error("engine: weight scratch overflow");
+    for (const Seg & sg : M.segs) {
+        XArgs a{sg.rows, M.K, sg.row0, sg.rows, 0, 0, 0, 0};
+        fc(0, 0, sg.fmt);
+        threads("k_expand_f", a, {B(M.buf, sg.off), B(bWf, off)}, M.K / 32, sg.rows);
+    }
+    wfCur += bytes;
+    return B(bWf, off);
+}
+
+B EngineImpl::fp16(const Mat & M) {
+    if (M.direct()) return B(M.buf, M.segs[0].off);
+    const size_t off = wfCur, bytes = ((size_t) M.rows * M.K * 2 + 63) & ~(size_t) 63;
+    if (off + bytes > wfCap) throw std::runtime_error("engine: FP16 scratch overflow");
+    expand(M, bWf, off);
+    wfCur += bytes;
+    return B(bWf, off);
+}
+
+void EngineImpl::dump(const char * name, int il, B b, size_t rowElems, size_t ld, int N, bool half) {
+    if (!dumpF) return;
+    flush(true);
+    char nm[96];
+    if (il >= 0) snprintf(nm, sizeof nm, "%s-%d", name, il);
+    else snprintf(nm, sizeof nm, "%s", name);
+    if (const char * only = getenv("QW_DUMP_ONLY")) {     // comma-separated name prefixes
+        bool hit = false;
+        for (const char * p = only; *p && !hit;) {
+            const char * e = strchr(p, ',');
+            const size_t len = e ? (size_t) (e - p) : strlen(p);
+            hit = len > 0 && strncmp(nm, p, len) == 0;
+            p += len + (e ? 1 : 0);
+        }
+        if (!hit) return;
+    }
+    const int32_t nl = (int32_t) strlen(nm), nd = 2;
+    const int64_t dims[4] = {(int64_t) rowElems, N, 1, 1};
+    fwrite(&nl, 4, 1, dumpF); fwrite(nm, 1, nl, dumpF); fwrite(&nd, 4, 1, dumpF); fwrite(dims, 8, 4, dumpF);
+    std::vector<float> row(rowElems);
+    const uint8_t * p = (const uint8_t *) b.buf.contents + b.off;
+    for (int n = 0; n < N; ++n) {
+        if (half) {
+            const __fp16 * s = (const __fp16 *) p + (size_t) n * ld;
+            for (size_t i = 0; i < rowElems; ++i) row[i] = (float) s[i];
+        } else {
+            memcpy(row.data(), (const float *) p + (size_t) n * ld, rowElems * 4);
+        }
+        fwrite(row.data(), 4, rowElems, dumpF);
+    }
+    fflush(dumpF);
+}
+
+// ----------------------------------------------------------------------------------------------------
+// forward pass over N tokens at positions pos0..
+// ----------------------------------------------------------------------------------------------------
+
+// add the last block output to the residual streams without producing anything else
+void EngineImpl::combine(int N) {
+    if (!pending) return;
+    HcNormArgs na{(uint32_t) N, hp.eps, 1, LIW, LR, 0, 0, 0};
+    groups("k_hc_norm", na, {B(bR), B(bA), B(bLI), B(bDummy), B(bDummy), B(bDummy), B(bDummy)}, hp.HC, N, 32);
+    pending = false;
+}
+
+// residual streams -> block input (bXh as halves, bXf as floats).  bLI keeps the per-stream weights of the
+// block's output in columns LR.. (not for the head mixer)
+void EngineImpl::mixer(const Mat & DI, const Mat & UP, B gamma, int N) {
+    HcNormArgs na{(uint32_t) N, hp.eps, pending ? 1u : 0u, LIW, LR, mixF32 ? 2u : 1u, 0, 0};
+    if (dec) groups("d_hc_norm", na, {B(bR), B(bA), B(bLI), gamma, B(bXn), B(bInv)}, hp.HC, N, D / 4);
+    else groups("k_hc_norm", na, {B(bR), B(bA), B(bLI), gamma, B(bXn), B(bInv), B(bXnF)}, hp.HC, N, 32);
+    pending = false;
+    HcLoArgs la{(uint32_t) N, LIW, mixF32 ? 1u : 0u, 0};
+    if (dec) {
+        mv(N, 4, DI, B(bXn), W, B(bLI), LIW, B(bLoD));
+        DMixArgs da{LIW, D, 0, 0};
+        fc(N, 0, UP.segs[0].fmt);
+        groups("d_hc_mix", da, {B(UP.buf, UP.segs[0].off), B(bLoD), B(bR), gamma, B(bInv), B(bXh), B(bXf)}, D, 1, 32);
+        return;
+    }
+    if (mixF32) {
+        gemm("k_gemm_ff_f", B(bXnF), fp32(DI), B(bLI), N, DI.rows, W, W, LIW);
+        threads("k_hc_lo", la, {B(bLI), B(bLo), B(bLoF)}, LR / 4, N);
+        gemm("k_gemm_ff_f", B(bLoF), fp32(UP), B(bG), N, W, LR, LR, W);
+    } else {
+        gemm("k_gemm_hh_f", B(bXn), fp16(DI), B(bLI), N, DI.rows, W, W, LIW);
+        threads("k_hc_lo", la, {B(bLI), B(bLo), B(bLoF)}, LR / 4, N);
+        gemm("k_gemm_hh_f", B(bLo), fp16(UP), B(bG), N, W, LR, LR, W);
+    }
+    HcMixArgs ma{(uint32_t) N, D, 0, 0};
+    threads("k_hc_mix", ma, {B(bR), gamma, B(bInv), B(bG), B(bXh), B(bXf)}, D / 4, N);
+}
+
+// n-gram embeddings into the residual
+void EngineImpl::ple(const LayerW & L, const int32_t * toks, int N, int pos0) {
+    combine(N);
+    XArgs xa{(uint32_t) N, D, 0, (uint32_t) N, 0, 0, 0, 0};
+    threads("k_f2h", xa, {B(bPleF), B(bPleE)}, D / 4, N);
+    gemm("k_gemm_hh_f", B(bPleE), fp16(L.PK), B(bPKey), N, W, D, D, W);
+    gemm("k_gemm_hh_f", B(bPleE), fp16(L.PV), B(bPVal), N, D, D, D, D);
+    PleArgs pa{(uint32_t) N, (uint32_t) pos0, hp.eps, 0};
+    groups("k_ple_gate", pa, {B(bPKey), B(bPVal), B(bR), B(L.small, L.oPk * 4), B(L.small, L.oPq * 4), B(L.small, L.oPc * 4), B(bPG), B(bPN)},
+           hp.HC, N, 32);
+    threads("k_ple_apply", pa, {B(bPVal), B(bPG), B(bPN), B(bPleHist), B(L.small, L.oPw * 4), B(bR)}, W / 4, N);
+    const int cnt = std::min(N, PSLOTS);
+    PleHistArgs ha{(uint32_t) N, (uint32_t) pos0, (uint32_t) (N - cnt), 0};
+    threads("k_ple_hist", ha, {B(bPN), B(bPleHist)}, W / 4, cnt);
+}
+
+// delta-net: gates, convolution + norms, history.  P rows = [q|k|v raw (GC) | z (GV) | beta | alpha]
+void EngineImpl::gdn_front(const LayerW & L, int N, int pos0, B P, uint32_t ldp, B CQ, B GB, uint32_t slot0, uint32_t mask) {
+    GatesArgs ga{(uint32_t) N, ldp, GC + GV, slot0, mask, 0, 0, 0};
+    threads("k_gdn_gates", ga, {P, B(L.small, L.oDt * 4), B(L.small, L.oA * 4), GB}, hp.GVH, N);
+    GPrepArgs pa{(uint32_t) N, pos0, ldp, slot0, mask, hp.eps, 0, 0};
+    const size_t ho = (size_t) L.gi * HSLOTS * GC * 4;
+    groups("k_gdn_prep", pa, {P, B(L.small, L.oConv * 4), B(bHist, ho), CQ}, GC / hp.DS, N, 32);
+    const int cnt = std::min(N, HSLOTS);
+    HistArgs ha{(uint32_t) N, (uint32_t) pos0, ldp, (uint32_t) (N - cnt)};
+    threads("k_hist_store", ha, {P, B(bHist, ho)}, GC / 4, cnt);
+}
+
+// attention over the cells the indexer selects.  Input bXh, output bOh (before the output projection).
+void EngineImpl::attention(const LayerW & L, int N, int pos0, int il, bool kvOnly) {
+    const int KP = hp.KP, TOPP = hp.TOPP;
+    if (dec) mv(N, 0, L.IN, B(bXh), D, B(bP), AIN);
+    else gemm("k_gemm_hh_f", B(bXh), fp16(L.IN), B(bP), N, AIN, D, D, AIN);
+    APrepArgs a{(uint32_t) N, (uint32_t) pos0, AIN, 0, 1.0f / sqrtf((float) hp.DH), hp.eps, 0, 0};
+    groups("k_attn_prep", a, {B(bP), B(L.small, L.oQN * 4), B(L.small, L.oKN * 4), B(bRope), B(bQG), B(kvK[L.ai]), B(kvV[L.ai])},
+           hp.NH + 2 * hp.NKV, N, 32);
+    prof("attn in");
+    // indexer: queries, raw keys into the cache, pooled keys of the blocks this batch completes
+    if (dec) mv(N, 0, L.IQK, B(bXh), D, B(bPI), IQW);
+    else gemm("k_gemm_hh_f", B(bXh), fp16(L.IQK), B(bPI), N, IQW, D, D, IQW);
+    IdxArgs ia{(uint32_t) N, (uint32_t) pos0, IQW, hp.eps};
+    groups("k_idx_prep", ia, {B(bPI), B(L.small, L.oIQN * 4), B(bRope), B(bQI), B(kvI[L.ai])}, hp.IH + 1, N, 32);
+    const int b0 = pos0 / KP, b1 = (pos0 + N) / KP;
+    if (b1 > b0) {
+        PoolArgs pa{(uint32_t) b0, (uint32_t) (b1 - b0), hp.eps, 0};
+        groups("k_idx_pool", pa, {B(kvI[L.ai]), B(L.small, L.oIKN * 4), B(bRopeP), B(kvP[L.ai])}, b1 - b0, 1, 32);
+    }
+    if (kvOnly) return;
+    // tokens that see more than TOPP complete blocks pick the best TOPP
+    const int nDense = std::max(0, std::min(N, (TOPP + 1) * KP - 1 - pos0));
+    if (nDense < N) {
+        const int nPool = b1, ldS = (nPool + 3) & ~3;
+        const int chunk = std::max(1, std::min(N - nDense, (int) (((size_t) 256 << 20) / 4 / ldS)));
+        if (!bScore || bScore.length < (size_t) chunk * ldS * 4) {
+            flush(true);
+            drop_buf(bScore);
+            bScore = new_buf((size_t) chunk * ldS * 4 * 5 / 4 + 65536);
+        }
+        const bool gpuRank = dec;                          // generation: no round trip through the CPU
+        for (int n0 = nDense; n0 < N; n0 += chunk) {
+            const int cn = std::min(chunk, N - n0);
+            ScoreArgs sa{(uint32_t) n0, (uint32_t) cn, (uint32_t) nPool, (uint32_t) ldS, 1.0f / sqrtf((float) hp.ID), 0, 0, 0};
+            threads("k_idx_score", sa, {B(bQI), B(kvP[L.ai]), B(bScore)}, nPool, cn);
+            if (gpuRank && nPool < rankMax) {
+                RankArgs ra{(uint32_t) pos0, (uint32_t) n0, (uint32_t) ldS, 0};
+                groups("d_idx_rank", ra, {B(bScore), B(bSelP)}, nPool, cn, 32);
+                continue;
+            }
+            if (gpuRank) {      // many blocks: rank only those that can be among the best
+                const uint32_t c = (uint32_t) std::max(1, nPool / 1024), nc = ((uint32_t) nPool + c - 1) / c;
+                RankFArgs ra{(uint32_t) pos0, (uint32_t) n0, (uint32_t) ldS, c, 4096, 0, 0, 0};
+                threads("d_idx_cmax", ra, {B(bScore), B(bCMax)}, nc, cn);
+                groups("d_idx_thr", ra, {B(bCMax), B(bThr)}, nc, cn, 32);
+                groups("d_idx_rankf", ra, {B(bScore), B(bSelP), B(bThr)}, nPool, cn, 32);
+                continue;
+            }
+            flush(true);
+            const float * S = (const float *) bScore.contents;
+            int32_t * sel = (int32_t *) bSelP.contents;
+            dispatch_apply(cn, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+                const int n = n0 + (int) i;
+                const int nv = (pos0 + n + 1) / KP;      // complete blocks this token sees
+                const float * s = S + i * (size_t) ldS;
+                std::vector<int32_t> ix(nv);
+                for (int j = 0; j < nv; ++j) ix[j] = j;
+                std::nth_element(ix.begin(), ix.begin() + TOPP, ix.end(),
+                                 [s](int32_t x, int32_t y) { return s[x] != s[y] ? s[x] > s[y] : x < y; });
+                memcpy(sel + (size_t) (n - nDense) * TOPP, ix.data(), (size_t) TOPP * 4);
+            });
+        }
+        if (dumpF) dump("indexer_score", il, B(bScore), nPool, ldS, std::min(chunk, N - nDense), false);
+    }
+    prof("attn index");
+    if (dec) {
+        const uint32_t ldS = (uint32_t) (TOPP * KP + KP + 4);
+        DAttnArgs da{(uint32_t) N, (uint32_t) pos0, (uint32_t) nDense, AIN, DQ, ldS, 0, 0};
+        threads("d_attn_score", da, {B(bQG), B(kvK[L.ai]), B(bSelP), B(bSc)}, std::min<size_t>(ldS - 4, pos0 + N), (size_t) N * hp.NH);
+        groups("d_attn_soft", da, {B(bSc)}, (size_t) N * hp.NH, 1, 32);
+        groups("d_attn_out", da, {B(bSc), B(kvV[L.ai]), B(bSelP), B(bP), B(bOh)}, hp.DH / 16, (size_t) N * hp.NH, 32);
+        return;
+    }
+    ASelArgs sa{(uint32_t) N, (uint32_t) pos0, AIN, (uint32_t) nDense, DQ, 0, 0, 0};
+    groups("k_attn_sel", sa, {B(bQG), B(kvK[L.ai]), B(kvV[L.ai]), B(bP), B(bSelP), B(bOh)}, hp.NKV, N, hp.NH / hp.NKV * 32);
+}
+
+// feed-forward: NU of NE experts chosen per token, plus the shared expert.  Input bXh / bXf, output bA.
+void EngineImpl::experts(const LayerW & L, int N, int il) {
+    const uint32_t NE = hp.NE, NU = hp.NU, FE = hp.FE, FS = hp.FS;
+    if (dec) {
+        // generation: everything stays on the GPU
+        RouterArgs ra{(uint32_t) N, NE + 1, 0, 0};
+        groups("k_router", ra, {B(bXf), B(L.router), B(bRL)}, NE + 1, N, 32);
+        groups("d_route", ra, {B(bRL), B(bEx), B(bTl)}, NE, N, 32);
+        threads("d_route_w", ra, {B(bRL), B(bTl), B(bWg)}, NU + 1, N);
+        mv(N, 0, L.SGU, B(bXh), D, B(bHs), FS, B(bDummy), 0, FS);
+        mv(N, 3, L.SGU, B(bXh), D, B(bActS), FS, B(bHs), FS, FS);
+        mv(N, 0, L.SDN, B(bActS), FS, B(bYsh), D);
+        MvXArgs xa{D, D, FE, FE};
+        fc(1, 0, L.EG.segs[0].fmt);
+        groups("d_mv_x", xa, {B(L.EG.buf, L.EG.segs[0].off), B(bXh), B(bHe), B(bDummy), B(bEx)}, FE / mvr, (size_t) N * NU, 32);
+        fc(1, 3, L.EU.segs[0].fmt);
+        groups("d_mv_x", xa, {B(L.EU.buf, L.EU.segs[0].off), B(bXh), B(bHe), B(bAe), B(bEx)}, FE / mvr, (size_t) N * NU, 32);
+        ExpDnArgs ea{D, 0, 0, 0};
+        fc(1, 0, L.EDN.segs[0].fmt);
+        groups("d_exp_dn", ea, {B(L.EDN.buf, L.EDN.segs[0].off), B(bAe), B(bEx), B(bWg), B(bYsh), B(bA)}, D / mvr, N, 32);
+        return;
+    }
+    gemm("k_gemm_ff_f", B(bXf), B(L.router), B(bRL), N, NE + 1, D, D, NE + 1);
+    prof("router");
+    gemm("k_gemm_hh_f", B(bXh), fp16(L.SGU), B(bHs), N, 2 * FS, D, D, 2 * FS);
+    ActArgs ca{(uint32_t) N, FS, 0, 0};
+    threads("k_act", ca, {B(bHs), B(bActS)}, FS / 4, N);
+    gemm("k_gemm_hh_f", B(bActS), fp16(L.SDN), B(bYsh), N, D, FS, FS, D);
+    prof("shared exp");
+    // Small batches use the experts straight from their quantized rows; larger ones convert them to FP16 for
+    // the matrix primitive (with enough tokens every expert is in use: all are converted while the router runs).
+    const bool direct = N <= directMax;
+    const bool all = !direct && (size_t) N * NU >= (size_t) NE * 4;
+    if (all) {
+        expand(L.EG, bWeGU, 0, 0, 0, 0, FE, 2 * FE);
+        expand(L.EU, bWeGU, 0, 0, 0, FE, FE, 2 * FE);
+        expand(L.EDN, bWeDN, 0);
+    }
+    flush(true);
+    prof("expand exp");
+
+    // routing: softmax over the experts, the NU best, their weights renormalised
+    const float * RL = (const float *) bRL.contents;
+    float * wg = (float *) bWg.contents;
+    int32_t * slot = (int32_t *) bSlot.contents;
+    std::vector<int32_t> & ex = routeEx;
+    ex.resize((size_t) N * NU);
+    int32_t * exP = ex.data();
+    const size_t per = 64;
+    const float * forced = nullptr;
+    if (dumpF && routeRef.count(il) && routeRef[il].size() == (size_t) N * NE) forced = routeRef[il].data();
+    dispatch_apply(((size_t) N + per - 1) / per, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t ci) {
+        std::vector<int32_t> ix(NE);
+        for (size_t n = ci * per; n < std::min((size_t) N, (ci + 1) * per); ++n) {
+            const float * l = RL + n * (NE + 1);
+            for (uint32_t e = 0; e < NE; ++e) ix[e] = (int32_t) e;
+            std::partial_sort(ix.begin(), ix.begin() + NU, ix.end(), [l](int32_t x, int32_t y) { return l[x] != l[y] ? l[x] > l[y] : x < y; });
+            if (forced) {
+                const float * fl = forced + n * NE;
+                for (uint32_t e = 0; e < NE; ++e) ix[e] = (int32_t) e;
+                std::partial_sort(ix.begin(), ix.begin() + NU, ix.end(), [fl](int32_t x, int32_t y) { return fl[x] != fl[y] ? fl[x] > fl[y] : x < y; });
+            }
+            float mx = l[ix[0]], sum = 0, p[16];
+            for (uint32_t k = 0; k < NU; ++k) { p[k] = expf(l[ix[k]] - mx); sum += p[k]; }
+            for (uint32_t k = 0; k < NU; ++k) { wg[n * (NU + 4) + k] = p[k] / sum; exP[n * NU + k] = ix[k]; }
+            wg[n * (NU + 4) + NU] = 1.0f / (1.0f + expf(-l[NE]));
+        }
+    });
+    // rows sorted by expert; a tile / chunk is (expert, first slot, slots)
+    const uint32_t nSlots = (uint32_t) N * NU, step = direct ? (uint32_t) BMAX : (uint32_t) TILE;
+    std::vector<int32_t> cnt(NE, 0), start(NE, 0);
+    for (size_t i = 0; i < nSlots; ++i) ++cnt[exP[i]];
+    int32_t * tile = (int32_t *) bTile.contents;
+    uint32_t nTiles = 0, at = 0;
+    for (uint32_t e = 0; e < NE; ++e) {
+        start[e] = (int32_t) at;
+        for (uint32_t o = 0; o < (uint32_t) cnt[e]; o += step) {
+            tile[nTiles * 4] = (int32_t) e;
+            tile[nTiles * 4 + 1] = (int32_t) (at + o);
+            tile[nTiles * 4 + 2] = (int32_t) std::min(step, (uint32_t) cnt[e] - o);
+            ++nTiles;
+        }
+        at += (uint32_t) cnt[e];
+    }
+    int32_t * idx = (int32_t *) bIdx.contents;
+    for (int n = 0; n < N; ++n)
+        for (uint32_t k = 0; k < NU; ++k) {
+            const int32_t s = start[exP[(size_t) n * NU + k]]++;
+            idx[s] = n;
+            slot[(size_t) n * NU + k] = s;
+        }
+    if (direct) {
+        int32_t * self = (int32_t *) bSelf.contents;
+        for (uint32_t i = 0; i < nSlots; ++i) self[i] = (int32_t) i;
+        prof("route cpu");
+        MvCArgs c1{D, D, FE, FE};
+        fc(0, 0, L.EG.segs[0].fmt);
+        groups("k_mv_c", c1, {B(L.EG.buf, L.EG.segs[0].off), B(bXh), B(bHe), B(bDummy), B(bTile), B(bIdx)}, FE / 2, nTiles, 32);
+        fc(0, 3, L.EU.segs[0].fmt);
+        groups("k_mv_c", c1, {B(L.EU.buf, L.EU.segs[0].off), B(bXh), B(bHe), B(bAe), B(bTile), B(bIdx)}, FE / 2, nTiles, 32);
+        prof("exp gemm gu");
+        MvCArgs c2{FE, FE, D, D};
+        fc(0, 0, L.EDN.segs[0].fmt);
+        groups("k_mv_c", c2, {B(L.EDN.buf, L.EDN.segs[0].off), B(bAe), B(bYe), B(bDummy), B(bTile), B(bSelf)}, D / 2, nTiles, 32);
+        prof("exp gemm dn");
+    } else {
+        if (!all)
+            for (uint32_t e = 0; e < NE; ++e) {
+                if (!cnt[e]) continue;
+                expand(L.EG, bWeGU, 0, e * FE, FE, e * 2 * FE);
+                expand(L.EU, bWeGU, 0, e * FE, FE, e * 2 * FE + FE);
+                expand(L.EDN, bWeDN, 0, e * D, D, e * D);
+            }
+        prof("route cpu");
+        GatherArgs ga{nSlots, D, 0, 0};
+        threads("k_gather", ga, {B(bIdx), B(bXh), B(bXs)}, D / 8, nSlots);
+        prof("exp gather");
+        GemmEArgs g1{2 * FE, D, D, 2 * FE};
+        groups("k_gemm_moe", g1, {B(bXs), B(bWeGU), B(bHe), B(bTile)}, (2 * FE + TILE - 1) / TILE, nTiles, 128);
+        prof("exp gemm gu");
+        ActArgs ea{nSlots, FE, 0, 0};
+        threads("k_act", ea, {B(bHe), B(bAe)}, FE / 4, nSlots);
+        prof("exp act");
+        GemmEArgs g2{D, FE, FE, D};
+        groups("k_gemm_moe", g2, {B(bAe), B(bWeDN), B(bYe), B(bTile)}, (D + TILE - 1) / TILE, nTiles, 128);
+        prof("exp gemm dn");
+    }
+    MergeArgs ma{(uint32_t) N, 0, 0, 0};
+    threads("k_moe_merge", ma, {B(bYe), B(bYsh), B(bSlot), B(bWg), B(bA)}, D / 4, N);
+    if (dumpF) dump("ffn_moe_logits", il, B(bRL), NE, NE + 1, N, false);
+}
+
+// one block: [n-gram embeddings] mixer -> delta-net or attention -> mixer -> experts.  The block outputs are
+// added to the residual lazily (see `pending`).
+void EngineImpl::layer(const LayerW & L, int il, const int32_t * toks, int N, int pos0) {
+    wfCur = 0;
+    if (il == hp.pleLayer) {
+        tag = "ple";
+        ple(L, toks, N, pos0);
+        prof("ple");
+        if (dumpF) dump("ple_gate", il, B(bPG), hp.HC, hp.HC, N, false);
+    }
+    tag = "mixa";
+    mixer(L.DIa, L.UPa, B(L.small, L.oNa * 4), N);
+    prof("mixer");
+    tag = L.attn ? "attn" : "gdn";
+    if (dumpF) dump("hc_mixed", il, B(bXf), D, D, N, false);
+    if (!L.attn) {
+        const B S(bS, (size_t) L.gi * GV * hp.DS * 4), snap(bSnap, (size_t) L.gi * GV * hp.DS * 4);
+        if (dec) {
+            mv(N, 0, L.IN, B(bXh), D, B(bP), GIN);
+            const B CQ(bCQr, (size_t) L.gi * HSLOTS * GC * 4), GB(bGBr, (size_t) L.gi * HSLOTS * 2 * hp.GVH * 4);
+            gdn_front(L, N, pos0, B(bP), GIN, CQ, GB, (uint32_t) pos0, HSLOTS - 1);
+            GdnArgs ga{(uint32_t) (passR + N), (uint32_t) gdnPos, HSLOTS - 1, (uint32_t) (passR + passTrue), (uint32_t) passR, GV,
+                       1.0f / sqrtf((float) hp.DS), 0};
+            groups("k_gdn", ga, {CQ, GB, S, B(bO), snap}, hp.DS / gcol, hp.GVH, 32);
+        } else {
+            gemm("k_gemm_hh_f", B(bXh), fp16(L.IN), B(bP), N, GIN, D, D, GIN);
+            prof("gemm in");
+            gdn_front(L, N, pos0, B(bP), GIN, B(bCQ), B(bGB), 0, 0xffffffffu);
+            GdnArgs ga{(uint32_t) N, 0, 0xffffffffu, (uint32_t) N, 0, GV, 1.0f / sqrtf((float) hp.DS), (uint32_t) snapAt};
+            groups("k_gdn", ga, {B(bCQ), B(bGB), S, B(bO), snap}, hp.DS / gcol, hp.GVH, 32);
+        }
+        GPostArgs pa{(uint32_t) N, GIN, GC, GV, hp.eps, 0, 0, 0};
+        groups("k_gdn_post", pa, {B(bO), B(bP), B(L.small, L.oSN * 4), B(bOh)}, hp.GVH, N, 32);
+        prof("gdn");
+        if (dumpF) dump("final_output", il, B(bOh), GV, GV, N, true);
+    } else {
+        attention(L, N, pos0, il);
+        prof("attention");
+        if (dumpF) dump("attn_gated", il, B(bOh), DQ, DQ, N, true);
+    }
+    if (dec) mv(N, 0, L.OUT, B(bOh), DQ, B(bA), D);
+    else gemm("k_gemm_hh_f", B(bOh), fp16(L.OUT), B(bA), N, D, DQ, DQ, D);
+    pending = true;
+    prof("gemm out");
+    if (dumpF) {
+        dump(L.attn ? "attn_out" : "linear_attn_out", il, B(bA), D, D, N, false);
+        combine(N);
+        dump("hc_combine", il, B(bR), W, W, N, false);
+    }
+    tag = "mixf";
+    mixer(L.DIf, L.UPf, B(L.small, L.oNf * 4), N);
+    prof("mixer");
+    tag = "exp";
+    if (dumpF) dump("hc_mixed", il, B(bXf), D, D, N, false);
+    experts(L, N, il);
+    pending = true;
+    prof("experts");
+    if (dumpF) {
+        dump("ffn_out", il, B(bA), D, D, N, false);
+        combine(N);
+        dump("l_last", il, B(bR), W, W, N, false);
+    }
+}
+
+// decode: a generation pass of N <= BMAX tokens, of which the first nTrue are certain and the rest drafts;
+// the delta-net state first replays the accepted tokens of the previous pass (gdnPos .. pos0 - 1).
+void EngineImpl::forward(const int32_t * toks, int N, int pos0, bool wantLogits, bool decode, int nTrue, int snapN) {
+    ensure_kv(pos0 + N);
+    dec = decode;
+    snapAt = decode ? 0 : snapN;
+    passR = dec ? pos0 - gdnPos : 0;
+    passTrue = nTrue;
+    if (dec && (N > BMAX || passR < 0 || passR + N > HSLOTS)) throw std::runtime_error("engine: internal error (replay window)");
+    if (!dec && gdnPos != pos0) throw std::runtime_error("engine: internal error (batch after an unsettled pass)");
+    profT = now_s();
+    const double profT0 = profT;
+    const int commitEvery = getenv("QW_COMMIT") ? atoi(getenv("QW_COMMIT")) : 0;
+    // the residual starts as HC copies of the token embedding
+    {
+        float * r = (float *) bRes.contents;
+        float * e = (float *) bXf.contents;
+        embed_rows(toks, N, e);
+        const uint32_t d = D, hc = hp.HC;
+        dispatch_apply(N, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t n) {
+            for (uint32_t s = 0; s < hc; ++s) memcpy(r + (n * hc + s) * d, e + n * d, d * 4);
+        });
+    }
+    ple_rows(toks, N, pos0, (float *) bPleF.contents);
+    fill_rope((float *) bRope.contents, pos0, N, 1);
+    fill_rope((float *) bRopeP.contents, pos0 / hp.KP * hp.KP, (pos0 + N) / hp.KP - pos0 / hp.KP, hp.KP);
+    pending = false;
+    prof("embed");
+    if (dumpF) dump("ple_embd", -1, B(bPleF), D, D, N, false);
+
+    for (int il = 0; il < hp.nLayers; ++il) {
+        layer(layers[il], il, toks, N, pos0);
+        if (dec && commitEvery && il % commitEvery == commitEvery - 1) flush(false);
+    }
+    // the head has its own mixer in place of an output norm
+    wfCur = 0;
+    tag = "head";
+    mixer(hDI, hUP, B(bHeadNorm), N);
+    if (dumpF) dump("result_norm", -1, B(bXf), D, D, N, false);
+    if (dec) mv(N, 0, head, B(bXh), D, B(bLogits), hp.vocab);
+    else if (wantLogits) mv(1, 0, head, B(bXh, (size_t) (N - 1) * D * 2), D, B(bLogits), hp.vocab);
+    prof("head");
+    const double tEnc = now_s();
+    flush(true);
+    if (dec && getenv("QW_TIME")) fprintf(stderr, "[time] pass: encode %.2f ms, wait %.2f ms\n", (tEnc - profT0) * 1e3, (now_s() - tEnc) * 1e3);
+    gdnPos = pos0 + (dec ? nTrue : N);
+    if (dumpF && wantLogits) dump("result_output_last", -1, B(bLogits), hp.vocab, hp.vocab, 1, false);
+
+    if (dec) {
+        memcpy(hTail.data(), bRes.contents, (size_t) N * W * 4);
+        passPos = pos0; passN = N; curRow = nTrue - 1;
+        for (int i = 0; i < N; ++i) passTok[i] = toks[i];
+        return;
+    }
+    // a batch: the draft block's cache needs every position.  Row n pairs the embedding of token n with the
+    // residual streams after position n - 1.
+    if (hasMtp) {
+        const LayerW & M = layers[hp.nLayers];
+        wfCur = 0;
+        tag = "mtp";
+        if (pos0 > 0) memcpy(bMHin.contents, hTail.data() + (size_t) curRow * W, (size_t) W * 4);
+        else memset(bMHin.contents, 0, (size_t) W * 4);
+        embed_rows(toks, N, (float *) bPleF.contents);
+        MtpInArgs ia{(uint32_t) N, hp.eps, 1, 0};
+        groups("d_mtp_in", ia, {B(bPleF), B(bRes), B(bMHin), B(M.small, M.oEN * 4), B(M.small, M.oHN * 4), B(bG)}, hp.HC, N, D / 4);
+        gemm("k_gemm_hh_f", B(bG), fp16(M.EH), B(bPKey), N * hp.HC, D, 2 * D, 2 * D, D);
+        bR = bPKey;
+        mixer(M.DIa, M.UPa, B(M.small, M.oNa * 4), N);
+        attention(M, N, pos0, hp.nLayers, true);
+        bR = bRes;
+        flush(true);
+        prof("mtp");
+    }
+    // snapshot inside the batch (the rings still hold what the positions after it need)
+    if (snapN > 0 && N - snapN <= HSLOTS - hp.NCONV && N - snapN + (hp.pleKern - 1) * hp.pleGram <= PSLOTS)
+        make_checkpoint(pos0 + snapN, (const float *) bSnap.contents, (const float *) bRes.contents + (size_t) (snapN - 1) * W, nullptr);
+    memcpy(hTail.data(), (const float *) bRes.contents + (size_t) (N - 1) * W, (size_t) W * 4);
+    passPos = pos0 + N - 1; passN = 1; curRow = 0;
+    passTok[0] = toks[N - 1];
+    mtpPos = pos0 + N;
+}
+
+// ----------------------------------------------------------------------------------------------------
+// prompt cache
+// ----------------------------------------------------------------------------------------------------
+void EngineImpl::save_checkpoint(bool promptEnd) {
+    const int pos = (int) seq.size();
+    if (pos == 0 || gdnPos != pos) return;
+    make_checkpoint(pos, (const float *) bS.contents, hTail.data() + (size_t) curRow * W, promptEnd ? logits() : nullptr);
+}
+
+// Snapshot at `pos`: delta-net states S, the residual streams h after position pos - 1 and, for a prompt
+// end, the logits.  What the convolutions need of the positions before `pos` must still be in the rings.
+void EngineImpl::make_checkpoint(int pos, const float * S, const float * h, const float * lg) {
+    for (size_t i = 0; i < ckpts.size();) {
+        if (ckpts[i].pos == pos) ckpts.erase(ckpts.begin() + i);
+        else ++i;
+    }
+    Checkpoint c;
+    c.pos = pos;
+    c.promptEnd = lg != nullptr;
+    const size_t ns = (size_t) nGdn * GV * hp.DS;
+    c.S.resize(ns);
+    float * dst = c.S.data();
+    const int ng = nGdn;
+    dispatch_apply(ng, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+        const size_t per = ns / ng;
+        memcpy(dst + i * per, S + i * per, per * 4);
+    });
+    const int nh = hp.NCONV - 1;
+    c.hist.resize((size_t) nGdn * nh * GC);
+    const float * H = (const float *) bHist.contents;
+    for (int g = 0; g < nGdn; ++g)
+        for (int j = 0; j < nh; ++j) {
+            const int p = pos - nh + j;
+            float * d = c.hist.data() + ((size_t) g * nh + j) * GC;
+            if (p >= 0) memcpy(d, H + ((size_t) g * HSLOTS + (p & (HSLOTS - 1))) * GC, GC * 4);
+            else memset(d, 0, GC * 4);
+        }
+    const int np = (hp.pleKern - 1) * hp.pleGram;
+    c.ple.resize((size_t) np * W);
+    const float * PH = (const float *) bPleHist.contents;
+    for (int j = 0; j < np; ++j) {
+        const int p = pos - np + j;
+        if (p >= 0) memcpy(c.ple.data() + (size_t) j * W, PH + (size_t) (p & (PSLOTS - 1)) * W, (size_t) W * 4);
+    }
+    c.h.assign(h, h + W);
+    if (lg) c.logits.assign(lg, lg + hp.vocab);
+    ckpts.push_back(std::move(c));
+    std::sort(ckpts.begin(), ckpts.end(), [](const Checkpoint & a, const Checkpoint & b) { return a.pos < b.pos; });
+    // bound memory (about 65 MB each): keep the newest two, thin out the rest where they are densest
+    while (ckpts.size() > 16) {
+        size_t victim = 0;
+        int best = INT32_MAX;
+        for (size_t i = 0; i + 2 < ckpts.size(); ++i) {
+            const int gap = ckpts[i].pos - (i ? ckpts[i - 1].pos : 0);
+            if (gap < best) { best = gap; victim = i; }
+        }
+        ckpts.erase(ckpts.begin() + victim);
+    }
+}
+
+// restore the newest checkpoint at or below maxPos; false if there is none
+bool EngineImpl::restore_checkpoint(int maxPos, bool needLogits) {
+    int best = -1;
+    for (int i = (int) ckpts.size() - 1; i >= 0; --i) {
+        if (ckpts[i].pos > maxPos) continue;
+        if (needLogits && (ckpts[i].pos != maxPos || ckpts[i].logits.empty())) break;
+        best = i;
+        break;
+    }
+    if (best < 0) return false;
+    flush(true);
+    const Checkpoint & c = ckpts[best];
+    const size_t ns = c.S.size();
+    float * S = (float *) bS.contents;
+    const float * src = c.S.data();
+    dispatch_apply(nGdn, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+        const size_t per = ns / nGdn;
+        memcpy(S + i * per, src + i * per, per * 4);
+    });
+    const int nh = hp.NCONV - 1;
+    float * H = (float *) bHist.contents;
+    for (int g = 0; g < nGdn; ++g)
+        for (int j = 0; j < nh; ++j) {
+            const int p = c.pos - nh + j;
+            if (p >= 0) memcpy(H + ((size_t) g * HSLOTS + (p & (HSLOTS - 1))) * GC, c.hist.data() + ((size_t) g * nh + j) * GC, GC * 4);
+        }
+    const int np = (hp.pleKern - 1) * hp.pleGram;
+    float * PH = (float *) bPleHist.contents;
+    for (int j = 0; j < np; ++j) {
+        const int p = c.pos - np + j;
+        if (p >= 0) memcpy(PH + (size_t) (p & (PSLOTS - 1)) * W, c.ple.data() + (size_t) j * W, (size_t) W * 4);
+    }
+    seq.resize(c.pos);
+    gdnPos = c.pos;
+    mtpPos = c.pos;
+    passPos = c.pos - 1; passN = 1; curRow = 0;
+    passTok[0] = seq.back();
+    memcpy(hTail.data(), c.h.data(), (size_t) W * 4);
+    if (needLogits) memcpy(bLogits.contents, c.logits.data(), c.logits.size() * 4);
+    pending = false;
+    ckpts.erase(ckpts.begin() + best + 1, ckpts.end());
+    return true;
+}
+
+// Draft block on n rows at positions pos0..: row i pairs the embedding of toks[i] with h[i] (the residual
+// streams after the previous position).  Every row refreshes the block's caches; with `full` the rows run
+// the whole block and the last one the draft head: its argmax is returned and its residual streams (the
+// h of a following draft) are left in row n - 1 of bMRes.
+int32_t EngineImpl::mtp_run(const float * h, const int32_t * toks, int n, int pos0, bool full) {
+    const LayerW & M = layers[hp.nLayers];
+    ensure_kv(pos0 + n);
+    const bool wasDec = dec;
+    dec = true;
+    tag = "mtp";
+    embed_rows(toks, n, (float *) bMEmb.contents);
+    memmove(bMHin.contents, h, (size_t) n * W * 4);
+    fill_rope((float *) bRope.contents, pos0, n, 1);
+    fill_rope((float *) bRopeP.contents, pos0 / hp.KP * hp.KP, (pos0 + n) / hp.KP - pos0 / hp.KP, hp.KP);
+    MtpInArgs ia{(uint32_t) n, hp.eps, 0, 0};
+    groups("d_mtp_in", ia, {B(bMEmb), B(bMHin), B(bMHin), B(M.small, M.oEN * 4), B(M.small, M.oHN * 4), B(bMX)}, hp.HC, n, D / 4);
+    for (int i = 0; i < n; ++i)
+        mv(hp.HC, 0, M.EH, B(bMX, (size_t) i * hp.HC * 2 * D * 2), 2 * D, B(bMRes, (size_t) i * W * 4), D);
+    bR = bMRes;
+    pending = false;
+    int32_t out = -1;
+    if (!full) {
+        mixer(M.DIa, M.UPa, B(M.small, M.oNa * 4), n);
+        attention(M, n, pos0, hp.nLayers, true);
+        flush(true);
+    } else {
+        layer(M, hp.nLayers, toks, n, pos0);
+        tag = "mtph";
+        mixer(M.hDI, M.hUP, B(M.small, M.oHeadN * 4), n);
+        mv(1, 0, headDraft, B(bXh, (size_t) (n - 1) * D * 2), D, B(bDraft), hp.vocab);
+        flush(true);
+        // argmax and its probability under the draft head
+        const float * l = (const float *) bDraft.contents;
+        float mx = 0;
+        vDSP_Length at = 0;
+        vDSP_maxvi(l, 1, &mx, &at, hp.vocab);
+        const float neg = -mx;
+        draftTmp.resize(hp.vocab);
+        vDSP_vsadd(l, 1, &neg, draftTmp.data(), 1, hp.vocab);
+        const int nn = hp.vocab;
+        vvexpf(draftTmp.data(), draftTmp.data(), &nn);
+        float z = 0;
+        vDSP_sve(draftTmp.data(), 1, &z, hp.vocab);
+        draftProb = 1.0f / z;
+        out = (int32_t) at;
+    }
+    bR = bRes;
+    dec = wasDec;
+    return out;
+}
+
+// Bring the recurrent state up to the end of the sequence: replay accepted drafts into the delta-net
+// state and give the draft block's cache the true inputs of those positions.
+void EngineImpl::settle() {
+    const int pos = (int) seq.size();
+    const int R = pos - gdnPos;
+    for (int il = 0; il < hp.nLayers && R > 0; ++il) {
+        const LayerW & L = layers[il];
+        if (L.attn) continue;
+        const B CQ(bCQr, (size_t) L.gi * HSLOTS * GC * 4), GB(bGBr, (size_t) L.gi * HSLOTS * 2 * hp.GVH * 4);
+        GdnArgs ga{(uint32_t) R, (uint32_t) gdnPos, HSLOTS - 1, (uint32_t) R, (uint32_t) R, GV, 1.0f, 0};
+        groups("k_gdn", ga, {CQ, GB, B(bS, (size_t) L.gi * GV * hp.DS * 4), B(bO), B(bSnap, (size_t) L.gi * GV * hp.DS * 4)}, hp.DS / gcol, hp.GVH, 32);
+    }
+    flush(true);
+    mtp_catch_up(nullptr, false);
+    gdnPos = pos;
+}
+
+// Give the draft block the true inputs of the positions it has not seen yet (accepted drafts of the last
+// pass): row p pairs token p with the residual after p - 1.  With `next` the token about to be appended
+// is added as the last row, and with `full` its draft successor is returned.
+int32_t EngineImpl::mtp_catch_up(const int32_t * next, bool full) {
+    const int pos = (int) seq.size();
+    if (!hasMtp) return -1;
+    std::vector<float> hin((size_t) (BMAX + 1) * W, 0.0f);
+    int32_t mt[BMAX + 1];
+    int nr = 0;
+    const int p0 = mtpPos;
+    if (pos + (next ? 1 : 0) - p0 > BMAX) throw std::runtime_error("engine: internal error (draft block backlog)");
+    for (int p = p0; p < pos + (next ? 1 : 0); ++p) {
+        const int row = p - 1 - passPos;
+        if (p > 0) {
+            if (row < 0 || row >= passN) throw std::runtime_error("engine: internal error (draft block catch-up)");
+            memcpy(hin.data() + (size_t) nr * W, hTail.data() + (size_t) row * W, (size_t) W * 4);
+        }
+        mt[nr++] = p < pos ? seq[p] : *next;
+    }
+    if (nr == 0) return -1;
+    const int32_t d = mtp_run(hin.data(), mt, nr, p0, full);
+    mtpPos = p0 + nr;
+    return d;
+}
+
+// y[b][r - rFrom] (op)= <W_r, x_b> for rows [rFrom, rFrom + rCount) of W and Bn right-hand sides.  mode 0 stores
+// f32, 1 adds, 3 stores silu(aux[b][r]) * <W_r, x_b> as halves, 4 stores f32 and silu(. / HC) as halves in aux.
+void EngineImpl::mv(int Bn, int mode, const Mat & Wm, B x, uint32_t ldx, B y, uint32_t ldy, B aux, uint32_t rFrom, uint32_t rCount) {
+    if (rCount == 0) rCount = Wm.rows - rFrom;
+    MvArgs a{Wm.K, ldx, ldy, 0};
+    for (const Seg & sg : Wm.segs) {
+        const uint32_t lo = std::max(sg.row0, rFrom), hi = std::min(sg.row0 + sg.rows, rFrom + rCount);
+        if (lo >= hi) continue;
+        const B w(Wm.buf, sg.off + (size_t) (lo - sg.row0) * fmt_row_bytes(sg.fmt, Wm.K));
+        const size_t rel = lo - rFrom;       // outputs start at the row rFrom
+        fc(Bn, mode, sg.fmt);
+        // long rows: one thread per 32 weights (a short loop per thread matters more than the thread count)
+        const bool wide = (int) Wm.K >= wideK && Wm.K % 1024 == 0;
+        const char * kn = wide ? "d_mv_w" : "d_mv";
+        const size_t gx = wide ? hi - lo : (hi - lo) / mvr, nt = wide ? Wm.K / 32 : 32;
+        if (mode == 3) groups(kn, a, {w, x, B(aux.buf, aux.off + rel * 4), B(y.buf, y.off + rel * 2)}, gx, 1, nt);
+        else groups(kn, a, {w, x, B(y.buf, y.off + rel * 4), B(aux.buf, mode == 4 ? aux.off + rel * 2 : aux.off)}, gx, 1, nt);
+    }
+}
+
+void EngineImpl::prof_report(const char * what, int n) {
+    if (!profOn) return;
+    double tot = 0;
+    for (auto & kv : profAcc) tot += kv.second;
+    fprintf(stderr, "[prof] %s: %d tokens, %.1f ms\n", what, n, tot * 1e3);
+    std::vector<std::pair<double, std::string>> v;
+    for (auto & kv : profAcc) v.push_back({kv.second, kv.first});
+    std::sort(v.rbegin(), v.rend());
+    for (auto & e : v) fprintf(stderr, "[prof]   %-14s %8.2f ms  %5.1f%%\n", e.second.c_str(), e.first * 1e3, 100 * e.first / tot);
+    profAcc.clear();
+}
+
+// ----------------------------------------------------------------------------------------------------
+bool EngineImpl::set_prompt(const std::vector<int32_t> & tokens, const std::function<bool(int, int)> & progress) {
+    if (tokens.empty()) throw std::runtime_error("engine: empty prompt");
+    if ((int) tokens.size() > opt.max_ctx) throw std::runtime_error("engine: prompt exceeds the context limit");
+    @autoreleasepool {
+    touch_use();
+    const double t0 = now_s();
+    size_t common = 0;
+    while (common < seq.size() && common < tokens.size() && seq[common] == tokens[common]) ++common;
+    flush(true);
+    tm = EngineTimings{};
+    // the same prompt again (regenerate): the prompt-end snapshot carries its logits
+    if (common == tokens.size() && restore_checkpoint((int) common, true)) {
+        tm.prompt_cached = (int) common;
+        tm.prompt_ms = (now_s() - t0) * 1e3;
+        return true;
+    }
+    // otherwise at least the last prompt token must be evaluated to produce logits
+    const size_t keep = std::min(common, tokens.size() - 1);
+    if (keep < seq.size()) {
+        const double tr = now_s();
+        const size_t had = seq.size();
+        if (keep == 0 || !restore_checkpoint((int) keep)) reset();
+        if (opt.verbose) fprintf(stderr, "engine: rollback %zu -> %zu tokens (common prefix %zu) in %.1f ms\n",
+                                 had, seq.size(), common, (now_s() - tr) * 1e3);
+    } else {
+        settle();
+    }
+    const size_t start = seq.size();
+    const int total = (int) (tokens.size() - start);
+    tm.prompt_cached = (int) start;
+    const bool allDecode = getenv("QW_DECALL") != nullptr;      // debugging: the prompt through generation passes
+    int done = 0;
+    while (done < total) {
+        const int left = total - done;
+        const bool viaDecode = allDecode || left <= 3 * BMAX;
+        const int n = allDecode ? 1 : viaDecode ? std::min(BMAX, left) : std::min(NB_, left);
+        const bool last = done + n == total;
+        const double tb = now_s();
+        const int pos = (int) seq.size();
+        const int32_t * tk = tokens.data() + start + done;
+        FILE * const df = dumpF;
+        if (allDecode && !last) dumpF = nullptr;
+        if (viaDecode) {
+            // a short tail: remember the state before it (see TAIL below)
+            if (done == 0 && pos > 0 && (ckpts.empty() || ckpts.back().pos != pos)) save_checkpoint(false);
+            // the draft block's cache is kept in step by the catch-up before and after
+            mtp_catch_up(tk, false);
+            forward(tk, n, pos, true, true, n);
+        } else {
+            // TAIL: chat templates rewrite the last few tokens of a prompt on the next turn (the generation
+            // prompt), and the delta-net state cannot be rewound, so the batch that ends the prompt also
+            // snapshots the state TAIL tokens before its end
+            const int TAIL = 8;
+            forward(tk, n, pos, last, false, n, last && n > TAIL ? n - TAIL : 0);
+        }
+        dumpF = df;
+        seq.insert(seq.end(), tk, tk + n);
+        if (viaDecode) mtp_catch_up(nullptr, false);
+        done += n;
+        prof_report(viaDecode ? "decode (prompt tail)" : "prefill batch", n);
+        if (last) save_checkpoint(true);
+        else if (!viaDecode && (ckpts.empty() || (int) seq.size() - ckpts.back().pos >= 8192)) save_checkpoint(false);
+        if (opt.verbose) fprintf(stderr, "engine: %s %d tokens in %.1f ms\n", viaDecode ? "decoded" : "batch of", n, (now_s() - tb) * 1e3);
+        tm.prompt_tokens = done;
+        tm.prompt_ms = (now_s() - t0) * 1e3;
+        if (!last && progress && !progress(done, total)) return false;
+    }
+    tm.prompt_ms = (now_s() - t0) * 1e3;
+    return true;
+    }
+}
+
+void EngineImpl::append(int32_t token) {
+    if ((int) seq.size() >= opt.max_ctx) throw std::runtime_error("engine: context is full");
+    touch_use();
+    const int pos = (int) seq.size();
+    // a verified draft: its logits are already there
+    if (statOn && pos == passPos + curRow + 1 && curRow + 1 < passN && passTok[curRow + 1] != token)
+        fprintf(stderr, "[draft] row %d p=%.3f rejected\n", curRow + 1, passProb[curRow + 1]);
+    if (pos == passPos + curRow + 1 && curRow + 1 < passN && passTok[curRow + 1] == token) {
+        ++curRow;
+        ++statAccepted;
+        ++statAc[curRow];
+        drAcc[curRow] += 1.0;
+        if (statOn) fprintf(stderr, "[draft] row %d p=%.3f accepted\n", curRow, passProb[curRow]);
+        seq.push_back(token);
+        return;
+    }
+    @autoreleasepool {
+        int32_t toks[BMAX];
+        toks[0] = token;
+        int n = 1;
+        const int room = std::min(opt.max_ctx - pos, BMAX);
+        int nDraft = hasMtp ? std::max(0, std::min(opt.draft, room - 1)) : 0;
+        // now and then a pass with a single draft, so that the cost of the further ones stays measured
+        if (nDraft > 1 && statPasses % 16 == 5 && !getenv("QW_DRAFT_MIN")) nDraft = 1;
+        profT = now_s();
+        // the draft block first sees the true inputs up to this token, then drafts its successors
+        // (the first draft is always worth its cost; later ones only while the chain is likely to hold)
+        int32_t d = mtp_catch_up(&token, nDraft > 0);
+        float joint = 1.0f;
+        for (int k = 1; k < BMAX; ++k) { drPred[k] *= 0.98; drAcc[k] *= 0.98; }
+        if (lastPassMs > 0 && pos == passPos + curRow + 1) {      // the last pass gave curRow + 1 tokens
+            emaPassMs += 0.05 * (lastPassMs - emaPassMs);
+            emaYield += 0.05 * (curRow + 1 - emaYield);
+        }
+        const double tAppend = now_s();
+        const float minOdds = getenv("QW_DRAFT_MIN") ? draftMin : (float) (draftCostMs * emaYield / emaPassMs);
+        const double rate = emaYield / emaPassMs;       // tokens per millisecond at the moment
+        const bool fixedMin = getenv("QW_DRAFT_MIN") != nullptr;
+        for (int k = 1; k < BMAX; ++k) drPredIn[k] *= 0.98;
+        while (nDraft > 0 && d >= 0) {
+            // the draft just computed goes into the pass if its row is likely to pay for itself
+            // (the first one always does: its evaluation came with the cache update)
+            const float jn = joint * draftProb;
+            if (n > 1 && !fixedMin && jn * draft_odds_in(n) < (float) (std::max(0.3, draftCostMs - emaMtpMs) * rate)) break;
+            passProb[n] = draftProb;
+            ++statDr[n];
+            drPredIn[n] += jn;
+            toks[n++] = d;
+            joint = jn;
+            // another draft costs its evaluation and a row
+            if (n > nDraft || joint * draft_odds(n) < minOdds) break;
+            drPred[n] += joint;
+            const double tm0 = now_s();
+            d = mtp_run((const float *) bMRes.contents, &toks[n - 1], 1, pos + n - 1, true);
+            emaMtpMs += 0.1 * ((now_s() - tm0) * 1e3 - emaMtpMs);
+        }
+        const double tDraft = now_s() - profT;
+        const double tp = now_s();
+        forward(toks, n, pos, true, true, 1);
+        if (getenv("QW_TIME")) fprintf(stderr, "[time] append: %d rows, drafting %.2f ms, pass %.2f ms\n", n, tDraft * 1e3, (now_s() - tp) * 1e3);
+        if (profOn) profAcc["draft"] += tDraft;
+        lastPassMs = (now_s() - tAppend) * 1e3;
+        emaRows[n] = nRows[n] ? emaRows[n] + 0.1 * (lastPassMs - emaRows[n]) : lastPassMs;
+        ++nRows[n];
+        // what a draft beyond the first costs, from the passes seen so far
+        if (nRows[2] >= 2) {
+            double c = 0;
+            for (int k = 3; k <= BMAX; ++k)
+                if (nRows[k] >= 3) c = std::max(c, (emaRows[k] - emaRows[2]) / (k - 2));
+            if (c > 0) draftCostMs = std::max(0.5, c);
+        }
+        ++statPasses;
+        statDrafted += n - 1;
+        prof_report("pass", n);
+    }
+    seq.push_back(token);
+}
+
+// ----------------------------------------------------------------------------------------------------
+EngineImpl::EngineImpl(const GGUF & gguf, const EngineOptions & o) : opt(o) {
+    profOn = getenv("QW_PROF") != nullptr;
+    skipKey = getenv("QW_SKIP");
+    statOn = getenv("QW_STATS") != nullptr;
+    if (getenv("QW_DRAFT_MIN")) draftMin = (float) atof(getenv("QW_DRAFT_MIN"));
+    if (getenv("QW_RANKMAX")) rankMax = atoi(getenv("QW_RANKMAX"));
+    if (getenv("QW_WIDEK")) wideK = atoi(getenv("QW_WIDEK"));
+    if (getenv("QW_DIRECTMAX")) directMax = atoi(getenv("QW_DIRECTMAX"));
+    mixF32 = getenv("QW_MIX32") != nullptr;
+    if (getenv("QW_GCOL")) gcol = atoi(getenv("QW_GCOL"));
+    if (getenv("QW_MVR")) mvr = atoi(getenv("QW_MVR"));
+    dev = MTLCreateSystemDefaultDevice();
+    if (!dev) throw std::runtime_error("engine: no Metal device");
+    queue = [dev newCommandQueue];
+    {
+        MTLResidencySetDescriptor * d = [MTLResidencySetDescriptor new];
+        d.label = @"qwen4";
+        d.initialCapacity = 2048;
+        NSError * err = nil;
+        rset = [dev newResidencySetWithDescriptor:d error:&err];
+        if (rset) [queue addResidencySet:rset];
+        else if (opt.verbose) fprintf(stderr, "engine: no residency set (%s)\n", err.localizedDescription.UTF8String);
+    }
+    load_hparams(gguf);
+    build_library();
+    load_weights(gguf);
+    alloc_state();
+    // warm up: build the pipelines and fault in the scratch buffers so the first request is not slow
+    {
+        const double t0 = now_s();
+        std::vector<int32_t> warm(96);
+        for (size_t i = 0; i < warm.size(); ++i) warm[i] = (int32_t) (1000 + 37 * i);
+        const bool p = profOn;
+        profOn = false;
+        set_prompt(warm, nullptr);
+        for (int i = 0; i < 6; ++i) append(warm[i]);
+        for (int n : {5, 3, 2}) {
+            std::vector<int32_t> w2(warm.begin(), warm.begin() + n);
+            set_prompt(w2, nullptr);
+            for (int i = 0; i < 3; ++i) append(warm[i]);
+            reset();
+        }
+        // Drafting pays while the chance that a draft is accepted exceeds what it costs relative to a pass.
+        // Measure both on this machine.
+        if (hasMtp && opt.draft > 0 && !getenv("QW_DRAFT_MIN")) {
+            set_prompt(warm, nullptr);
+            const int userDraft = opt.draft;
+            int k = 0;
+            auto time_append = [&](int nd) {
+                opt.draft = nd;
+                draftMin = 0.0f;
+                double best = 1e9;
+                for (int rep = 0; rep < 4; ++rep) {
+                    const long before = statPasses;
+                    const double t = now_s();
+                    append(warm[40 + k++]);
+                    if (statPasses > before) best = std::min(best, now_s() - t);
+                }
+                return best;
+            };
+            const double t1 = time_append(0), t2 = time_append(1), t4 = time_append(BMAX - 1);
+            opt.draft = userDraft;
+            draftCostMs = std::max(0.5, (t4 - t2) / (BMAX - 2) * 1e3);
+            emaPassMs = t2 * 1e3;
+            emaYield = 1.8;
+            lastPassMs = 0;
+            for (int k = 0; k < BMAX; ++k) drPred[k] = drAcc[k] = drPredIn[k] = 0;
+            for (int k = 0; k <= BMAX; ++k) { emaRows[k] = 0; nRows[k] = 0; }
+            draftMin = 0.5f;
+            if (opt.verbose) fprintf(stderr, "engine: pass %.1f ms, with one draft %.1f ms, +%.1f ms per further draft\n", t1 * 1e3, t2 * 1e3, draftCostMs);
+            reset();
+        }
+        statPasses = statDrafted = statAccepted = 0;
+        for (int i = 0; i < BMAX; ++i) statDr[i] = statAc[i] = 0;
+        profOn = p;
+        if (opt.verbose) fprintf(stderr, "engine: warm-up %.2fs\n", now_s() - t0);
+    }
+    if (const char * df = getenv("QW_DUMP")) dumpF = fopen(df, "wb");
+    if (const char * rf = getenv("QW_ROUTE")) {
+        // validation: take the expert choices from the router logits of a reference dump, so that near-ties in the router do not hide other differences
+        FILE * f = fopen(rf, "rb");
+        int32_t nl;
+        while (f && fread(&nl, 4, 1, f) == 1) {
+            std::string nm(nl, 0);
+            int32_t nd; int64_t d[4];
+            if (fread(&nm[0], 1, nl, f) != (size_t) nl || fread(&nd, 4, 1, f) != 1 || fread(d, 8, 4, f) != 4) break;
+            const size_t n = (size_t) (d[0] * d[1] * d[2] * d[3]);
+            if (nm.rfind("ffn_moe_logits-", 0) == 0) {
+                std::vector<float> & v = routeRef[atoi(nm.c_str() + 15)];
+                v.resize(n);
+                if (fread(v.data(), 4, n, f) != n) break;
+            } else {
+                fseek(f, (long) n * 4, SEEK_CUR);
+            }
+        }
+        if (f) fclose(f);
+    }
+    touch_use();
+    if (rset) {
+        // warm-keeping workload: a small GEMM on its own queue and buffers
+        id<MTLCommandQueue> hbQueue = [dev newCommandQueue];
+        id<MTLComputePipelineState> hbPipe = pipe("k_gemm_hh_f");
+        static const uint32_t hn = 256, hm = 512, hk = 2304;
+        id<MTLBuffer> hbB = [dev newBufferWithLength:hn * hk * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> hbA = [dev newBufferWithLength:hm * hk * 2 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> hbC = [dev newBufferWithLength:hn * hm * 4 options:MTLResourceStorageModeShared];
+        heartbeat = std::thread([this, hbQueue, hbPipe, hbB, hbA, hbC] {
+            int tick = 0;
+            while (!hbStop.load()) {
+                const double idle = now_s() - lastUse.load();
+                const bool active = opt.keep_wired_s <= 0 || idle < (double) opt.keep_wired_s;
+                if (active && tick % 5 == 0) {
+                    std::lock_guard<std::mutex> lk(rsetMu);
+                    [rset requestResidency];
+                }
+                // after idling the GPU drops to a low power state and the next batch runs ~2x slower for a
+                // few hundred milliseconds; a tiny periodic workload prevents that
+                if (idle > 0.05 && idle < (double) opt.keep_warm_s) {
+                    @autoreleasepool {
+                        id<MTLCommandBuffer> c = [hbQueue commandBuffer];
+                        id<MTLComputeCommandEncoder> e = [c computeCommandEncoder];
+                        [e setComputePipelineState:hbPipe];
+                        GemmArgs a{hn, hm, hk, hk, hm, 0, 0, 0};
+                        [e setBytes:&a length:sizeof(a) atIndex:0];
+                        [e setBuffer:hbB offset:0 atIndex:1];
+                        [e setBuffer:hbA offset:0 atIndex:2];
+                        [e setBuffer:hbC offset:0 atIndex:3];
+                        [e dispatchThreadgroups:MTLSizeMake(hm / 64, hn / 64, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                        [e endEncoding];
+                        [c commit];
+                    }
+                }
+                ++tick;
+                usleep(100 * 1000);
+            }
+            if (opt.verbose && statPasses)
+                fprintf(stderr, "engine: draft cost %.2f ms, pass %.2f ms for %.2f tokens, odds %.2f %.2f %.2f; rows 1-4: %.1f %.1f %.1f %.1f ms\n", draftCostMs,
+                        emaPassMs, emaYield, draft_odds(1), draft_odds(2), draft_odds(3), emaRows[1], emaRows[2], emaRows[3], emaRows[4]);
+            if (opt.verbose && statPasses)
+                fprintf(stderr, "engine: %ld passes, %ld drafted, %ld accepted (by draft position: %ld/%ld %ld/%ld %ld/%ld)\n", statPasses,
+                        statDrafted, statAccepted, statAc[1], statDr[1], statAc[2], statDr[2], statAc[3], statDr[3]);
+        });
+    }
+}
+
+
+std::unique_ptr<Engine> Engine::create(const GGUF & gguf, const EngineOptions & opt) {
+    @autoreleasepool {
+        return std::make_unique<EngineImpl>(gguf, opt);
+    }
+}
+
+}  // namespace qw
