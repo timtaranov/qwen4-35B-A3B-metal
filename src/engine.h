@@ -15,6 +15,8 @@ struct EngineOptions {
     int batch = 4096;          // prompt-processing batch size (tokens per GPU pass)
     int draft = 3;             // generation: tokens drafted by the model's MTP head per pass (0..3)
     std::string mtp_model;     // optional GGUF holding the draft (MTP) block, for models that have none or to replace theirs
+    std::string engram;        // optional GGUF holding the n-gram embedding table (per_layer_token_embd), used instead
+                               // of the one that comes with the model (its second file)
     int keep_wired_s = 1800;   // keep GPU memory wired this long after the last request (0 = never unwire)
     int keep_warm_s = 600;     // keep the GPU out of its idle power state this long after the last request
                                // (a ~20 us workload every 100 ms; 0 = off)

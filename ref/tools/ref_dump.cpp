@@ -37,7 +37,11 @@ int main(int argc, char ** argv) {
     std::vector<llama_token> toks; { std::ifstream f(argv[2]); long long t; while (f >> t) toks.push_back((llama_token) t); }
     llama_backend_init();
     auto mp = llama_model_default_params(); mp.n_gpu_layers = getenv("NGL") ? atoi(getenv("NGL")) : 999;
-    llama_model * model = llama_model_load_from_file(argv[1], mp);
+    // REF_SHARDS=a.gguf[,b.gguf]: extra files of the model (llama.cpp's --shard / --ple), e.g. another n-gram table
+    std::vector<std::string> shards = {argv[1]};
+    if (const char * e = getenv("REF_SHARDS")) { std::string s = e; size_t p = 0; while (true) { size_t q = s.find(',', p); shards.push_back(s.substr(p, q - p)); if (q == std::string::npos) break; p = q + 1; } }
+    std::vector<const char *> paths; for (auto & s : shards) paths.push_back(s.c_str());
+    llama_model * model = paths.size() > 1 ? llama_model_load_from_splits(paths.data(), paths.size(), mp) : llama_model_load_from_file(argv[1], mp);
     if (!model) return 1;
     auto cp = llama_context_default_params();
     cp.n_ctx = (uint32_t) toks.size() + 64; cp.n_batch = n_batch; cp.n_ubatch = n_batch;

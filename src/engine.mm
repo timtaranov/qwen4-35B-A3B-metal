@@ -641,13 +641,20 @@ void EngineImpl::load_weights(const GGUF & g) {
     if (tokEmbd->dims.size() != 2 || tokEmbd->dims[0] != D || !dequant_supported(tokEmbd->type))
         throw std::runtime_error("engine: unsupported token embedding tensor");
 
-    // the n-gram embedding table is in the second file of a split model
+    // the n-gram embedding table is in the second file of a split model, or in a file of its own (--engram)
     pleEmbd = g.find("per_layer_token_embd.weight");
-    if (!pleEmbd) {
+    if (!opt.engram.empty()) {
+        shard2 = std::make_unique<GGUF>(opt.engram);
+        pleEmbd = shard2->find("per_layer_token_embd.weight");
+        if (!pleEmbd) throw std::runtime_error("engine: " + opt.engram + " has no per_layer_token_embd tensor");
+    } else if (!pleEmbd) {
         std::string p2 = g.path();
         const size_t at = p2.find("-00001-of-");
         if (at == std::string::npos) throw std::runtime_error("engine: the model file has no per_layer_token_embd tensor");
         p2.replace(at, 10, "-00002-of-");
+        if (access(p2.c_str(), R_OK) != 0)
+            throw std::runtime_error("engine: cannot read " + p2 + " (the model's n-gram embedding table); "
+                                     "put it next to the first file or pass a table with --engram");
         shard2 = std::make_unique<GGUF>(p2);
         pleEmbd = &shard2->get("per_layer_token_embd.weight");
     }
