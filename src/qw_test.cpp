@@ -1,7 +1,12 @@
 // Developer tool: run the engine on a token-id file, compare logits with a reference dump, time it.
 //   qw-test MODEL TOKENS [--ref FILE] [--greedy N] [--sample N] [--draft N] [--batch N] [--cachetest]
+// Image prompts: qw-test MODEL - --mtmd-ref DUMP (--mmproj FILE --image A.ppm[,B.ppm] | --nx N[,N]) [--greedy N]
+//   takes the token layout from a dump of ref/tools/ref_mtmd.cpp and compares logits and greedy tokens with it;
+//   the image rows come from our encoder, or with --nx (image tokens per row) from the dump, which tests the
+//   engine alone.  --upto K evaluates only the first K tokens (for QW_DUMP comparisons at that position).
 #include "engine.h"
 #include "gguf.h"
+#include "vision.h"
 
 #include <algorithm>
 #include <chrono>
@@ -31,7 +36,7 @@ static void compare(const float * a, const float * b, int n, const char * what) 
 
 int main(int argc, char ** argv) {
     if (argc < 3) { fprintf(stderr, "usage: %s model.gguf tokens.txt [--ref f] [--greedy n] [--batch n] [--repeat n] [--split k]\n", argv[0]); return 1; }
-    std::string ref; int greedy = 0, batch = 4096, repeat = 1, split = 0; bool verbose = false, cachetest = false; std::string tfdump, tfref; int tfn = 64; int aftergen = -1, sleepms = 0, draft = 3, nsample = 0; unsigned seed = 1; std::string mtpPath;
+    std::string ref; int greedy = 0, batch = 4096, repeat = 1, split = 0; bool verbose = false, cachetest = false; std::string tfdump, tfref; int tfn = 64; int aftergen = -1, sleepms = 0, draft = 3, nsample = 0; unsigned seed = 1; std::string mtpPath, mtmdRef, mmproj; int upto = 0; std::vector<std::string> images; std::vector<int> imgNx;
     for (int i = 3; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--ref") ref = argv[++i];
@@ -50,6 +55,11 @@ int main(int argc, char ** argv) {
         else if (a == "--tf-dump") tfdump = argv[++i];
         else if (a == "--tf-ref") tfref = argv[++i];
         else if (a == "--tf-n") tfn = atoi(argv[++i]);
+        else if (a == "--mtmd-ref") mtmdRef = argv[++i];
+        else if (a == "--mmproj") mmproj = argv[++i];
+        else if (a == "--upto") upto = atoi(argv[++i]);
+        else if (a == "--image") { std::string l = argv[++i]; for (size_t b = 0, e; b <= l.size(); b = e + 1) { e = std::min(l.find(',', b), l.size()); images.push_back(l.substr(b, e - b)); } }
+        else if (a == "--nx") { std::string l = argv[++i]; for (size_t b = 0, e; b <= l.size(); b = e + 1) { e = std::min(l.find(',', b), l.size()); imgNx.push_back(atoi(l.substr(b, e - b).c_str())); } }
     }
     std::vector<int32_t> toks; { std::ifstream f(argv[2]); long long t; while (f >> t) toks.push_back((int32_t) t); }
     try {
@@ -59,6 +69,70 @@ int main(int argc, char ** argv) {
         auto eng = qw::Engine::create(gguf, opt);
         printf("load: %.2fs, %zu prompt tokens\n", now_s() - t0, toks.size());
         const int nv = eng->n_vocab();
+
+        if (!mtmdRef.empty()) {
+            FILE * f = fopen(mtmdRef.c_str(), "rb"); int32_t nch = 0;
+            if (!f || fread(&nch, 4, 1, f) != 1) { fprintf(stderr, "bad mtmd ref\n"); return 1; }
+            std::vector<int32_t> p; int nImg = 0;
+            std::unique_ptr<qw::Vision> vision;
+            for (int c = 0; c < nch; ++c) {
+                int32_t hdr[2]; if (fread(hdr, 4, 2, f) != 2) return 1;
+                if (hdr[0] == 0) {
+                    std::vector<int32_t> t(hdr[1]); if (fread(t.data(), 4, t.size(), f) != t.size()) return 1;
+                    p.insert(p.end(), t.begin(), t.end());
+                    continue;
+                }
+                int32_t dim; if (fread(&dim, 4, 1, f) != 1) return 1;
+                std::vector<float> rows((size_t) hdr[1] * dim);
+                if (fread(rows.data(), 4, rows.size(), f) != rows.size()) return 1;
+                int nx = nImg < (int) imgNx.size() ? imgNx[nImg] : 0;
+                if (!mmproj.empty() && nImg < (int) images.size()) {
+                    std::ifstream im(images[nImg], std::ios::binary); std::string magic; int w = 0, h = 0, maxv = 0;
+                    im >> magic >> w >> h >> maxv; im.get();
+                    std::vector<uint8_t> rgb((size_t) w * h * 3); im.read((char *) rgb.data(), (std::streamsize) rgb.size());
+                    qw::VisionOptions vo; vo.verbose = true;
+                    if (!vision) vision = qw::Vision::create(mmproj, vo);
+                    qw::ImageEmbedding e = vision->encode(rgb.data(), w, h);
+                    if (e.data.size() != rows.size()) { fprintf(stderr, "image tokens differ from the reference\n"); return 1; }
+                    rows = std::move(e.data);
+                    nx = e.nx;
+                }
+                if (nx <= 0 || hdr[1] % nx) { fprintf(stderr, "give --mmproj and --image, or --nx (image tokens per row)\n"); return 1; }
+                eng->set_image(nImg, nx, hdr[1] / nx, std::move(rows));
+                for (int r = 0; r < hdr[1]; ++r) p.push_back(qw::Engine::image_token(nImg, r));
+                ++nImg;
+            }
+            int32_t rv = 0; if (fread(&rv, 4, 1, f) != 1 || rv != nv) { fprintf(stderr, "the dump has no logits\n"); return 1; }
+            std::vector<float> rl(nv); if (fread(rl.data(), 4, nv, f) != (size_t) nv) return 1;
+            int32_t ng = 0; std::vector<int32_t> rg;
+            if (fread(&ng, 4, 1, f) == 1 && ng > 0) { rg.resize(ng); if (fread(rg.data(), 4, ng, f) != (size_t) ng) return 1; }
+            fclose(f);
+            if (upto > 0 && upto < (int) p.size()) {     // only the first tokens (to compare dumps at that position)
+                p.resize(upto);
+                eng->set_prompt(p);
+                printf("prompt cut to %d tokens\n", upto);
+                return 0;
+            }
+            eng->set_prompt(p);
+            auto tm = eng->timings();
+            printf("prompt: %d tokens (%d images) in %.1f ms\n", tm.prompt_tokens, nImg, tm.prompt_ms);
+            compare(eng->logits(), rl.data(), nv, "last");
+            std::vector<int32_t> gen;
+            for (int g = 0; g < greedy; ++g) {
+                const float * l = eng->logits();
+                gen.push_back((int32_t) (std::max_element(l, l + nv) - l));
+                eng->append(gen.back());
+            }
+            size_t same = 0; while (same < gen.size() && same < rg.size() && gen[same] == rg[same]) ++same;
+            if (greedy) {
+                printf(" ours:"); for (auto t : gen) printf(" %d", t); printf("\n");
+                printf(" matching prefix: %zu / %zu\n", same, std::min(gen.size(), rg.size()));
+            }
+            // the same prompt again must come from the cache
+            eng->set_prompt(p);
+            printf("again: %d evaluated, %d cached\n", eng->timings().prompt_tokens, eng->timings().prompt_cached);
+            return 0;
+        }
 
         std::vector<float> refAll; int refPos = 0, refV = 0; std::vector<int32_t> refGen; std::vector<float> refLast;
         if (!ref.empty()) {

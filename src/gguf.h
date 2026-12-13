@@ -47,6 +47,7 @@ public:
     const std::string & str(const std::string & key) const;
     std::string str(const std::string & key, const std::string & def) const { return has(key) ? str(key) : def; }
     const std::vector<std::string> & str_array(const std::string & key) const;
+    std::vector<double> f64_array(const std::string & key) const;    // float array
     std::vector<int64_t> int_array(const std::string & key) const;   // any integer/bool array, widened
     size_t array_size(const std::string & key) const;
 

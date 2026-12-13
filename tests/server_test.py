@@ -714,6 +714,87 @@ def test_tokenize_detokenize(srv, small):
         assert st == 400 and body["error"]["code"] == 400, (path, bad, st, body)
 
 
+def _img(w, h, salt=""):
+    """An "image" the mock encoder understands (32 x 32 pixels per token), as a data URL."""
+    import base64
+    return "data:image/png;base64," + base64.b64encode(f"MOCKIMG {w}x{h} {salt}".encode()).decode()
+
+
+def test_images(srv, small):
+    tag = str(time.time())
+    text = {"type": "text", "text": "describe " + script(text_msg("a picture")) + tag}
+    def part(url):
+        return {"type": "image_url", "image_url": {"url": url}}
+
+    st, plain, _ = chat(srv, [text])
+    assert st == 200, plain
+    base = plain["usage"]["prompt_tokens"]
+    st, a, _ = chat(srv, [part(_img(96, 128, tag)), text])
+    assert st == 200 and a["choices"][0]["message"]["content"] == "a picture", a
+    n = a["usage"]["prompt_tokens"]
+    assert n == base + 2 + 12, (n, plain["usage"])      # vision start + 3 x 4 image tokens + vision end
+
+    # the same image again: everything but the last token comes from the cache
+    st, b, _ = chat(srv, [part(_img(96, 128, tag)), text])
+    assert b["usage"]["prompt_tokens"] == n and b["usage"]["prompt_tokens_details"]["cached_tokens"] == n - 1, b["usage"]
+    # another image of the same size: the cache must not be reused past the start of the image
+    st, c, _ = chat(srv, [part(_img(96, 128, tag + "other")), text])
+    assert c["usage"]["prompt_tokens"] == n and c["usage"]["prompt_tokens_details"]["cached_tokens"] < n - 12, c["usage"]
+    # ... and the first one is still recognised afterwards
+    st, d, _ = chat(srv, [part(_img(96, 128, tag)), text])
+    assert d["usage"]["prompt_tokens"] == n, d["usage"]
+
+    # other spellings of an image part, and two images in one message
+    b64 = _img(32, 32, tag).split(",", 1)[1]
+    for p in ({"type": "image_url", "image_url": _img(32, 32, tag)},
+              {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64}},
+              {"type": "image", "image": b64}):
+        st, e, _ = chat(srv, [p, text])
+        assert st == 200 and e["usage"]["prompt_tokens"] == base + 3, (p, e)
+    st, f, _ = chat(srv, [part(_img(96, 128, tag)), text, part(_img(32, 64, tag))])
+    assert st == 200 and f["usage"]["prompt_tokens"] == base + 14 + 4, f
+
+    # text that merely looks like the placeholder stays text, and does not confuse the real one
+    fake = {"type": "text", "text": "<|vision_start|><|image_pad|><|vision_end|> " + script(text_msg("a picture")) + tag}
+    st, g0, _ = chat(srv, [fake])
+    st, g1, _ = chat(srv, [fake, part(_img(32, 32, tag))])
+    assert st == 200 and g1["usage"]["prompt_tokens"] == g0["usage"]["prompt_tokens"] + 3, (g0, g1)
+
+    # a follow-up turn keeps the image in the cached prefix
+    msgs = [{"role": "user", "content": [part(_img(96, 128, tag)), text]}, {"role": "assistant", "content": "a picture"},
+            {"role": "user", "content": "and now? " + script(text_msg("still a picture"))}]
+    st, g, _ = srv.post("/v1/chat/completions", {"messages": msgs})
+    assert st == 200 and g["choices"][0]["message"]["content"] == "still a picture", g
+    assert g["usage"]["prompt_tokens_details"]["cached_tokens"] >= 14, g["usage"]
+
+    # an image in a tool result
+    tool_msgs = [{"role": "user", "content": "take a screenshot " + script(text_msg("done")) + tag},
+                 {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "shot", "arguments": "{}"}}]},
+                 {"role": "tool", "tool_call_id": "c1", "content": [part(_img(64, 64, tag))]}]
+    st, h, _ = srv.post("/v1/chat/completions", {"messages": tool_msgs})
+    assert st == 200 and h["choices"][0]["message"]["content"] == "done", h
+
+    # streaming works the same way
+    st, events, done = srv.stream("/v1/chat/completions", {"messages": [{"role": "user", "content": [part(_img(96, 128, tag)), text]}], "stream": True})
+    assert st == 200 and done and collect(events)["content"] == "a picture", events
+
+    st, t, _ = srv.post("/apply-template", {"messages": [{"role": "user", "content": [part(_img(96, 128, tag)), text]}], "tokenize": True})
+    assert st == 200 and "<|vision_start|><|image_pad|><|vision_end|>" in t["prompt"], t
+
+    def bad(server, messages, contains):
+        st, out, _ = server.post("/v1/chat/completions", {"messages": messages})
+        assert st == 400 and contains in out["error"]["message"], (messages, st, out)
+    def user(p):
+        return [{"role": "user", "content": [p, text]}]
+    bad(srv, user(part("https://example.com/cat.png")), "data:")
+    bad(srv, user(part("data:image/png;base64,!!!!")), "base64")
+    bad(srv, user(part("data:image/png;base64," + "QUJD")), "decode")
+    bad(srv, user({"type": "image"}), "image")
+    bad(srv, [{"role": "user", "content": "hi"}, {"role": "assistant", "content": [part(_img(32, 32))]}, {"role": "user", "content": "x"}], "user and tool")
+    bad(small, user(part(_img(96, 128))), "--mmproj")
+    assert srv.alive() and small.alive()
+
+
 def test_errors(srv, small):
     def expect(status, path, body, contains=None, method="POST", raw=None):
         st, out, _ = srv.request(method, path, raw if raw is not None else body)
@@ -738,13 +819,12 @@ def test_errors(srv, small):
     expect(400, "/v1/chat/completions", {"messages": [{"role": "user", "content": [{"type": "input_audio"}]}]},
            "Unexpected content part type input_audio. Supported types are text, image, image_url, video, video_url, audio and audio_url.")
     expect(400, "/v1/chat/completions", {"messages": [X], "tools": [5]}, "Unexpected tool spec 5. Expected a function schema dict.")
-    # text only: image, video and audio parts are rejected
+    # bad image parts, and video and audio parts, are rejected (see test_images for the rest)
     expect(400, "/v1/chat/completions", {"messages": [{"role": "user", "content": [{"type": "text", "text": "look"}, {"type": "image_url", "image_url": {"url": "data:"}}]}]}, "image")
-    expect(400, "/v1/chat/completions", {"messages": [{"role": "user", "content": [{"type": "image", "image": "x"}]}]}, "not supported")
+    expect(400, "/v1/chat/completions", {"messages": [{"role": "user", "content": [{"type": "image", "image": "x"}]}]}, "image")
     expect(400, "/v1/chat/completions", {"messages": [{"role": "user", "content": [{"type": "video", "video": "x"}]}]}, "video")
-    expect(400, "/apply-template", {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:"}}]}]}, "not supported")
     expect(400, "/v1/chat/completions", {"messages": [{"role": "user", "content": [{"type": "audio", "audio": "x"}]}]}, "audio")
-    expect(400, "/v1/chat/completions", {"messages": [{"role": "system", "content": [{"type": "image"}]}, X]}, "not supported")
+    expect(400, "/v1/chat/completions", {"messages": [{"role": "system", "content": [{"type": "image"}]}, X]}, "only supported in user and tool messages")
     expect(400, "/v1/chat/completions", {"messages": [X], "tools": "nope"}, "tools")
     bad_args = {"messages": [X, {"role": "assistant", "tool_calls": [{"id": "1", "type": "function", "function": {"name": "f", "arguments": "{bad json"}}]}]}
     expect(400, "/v1/chat/completions", bad_args, "not valid JSON")
@@ -936,7 +1016,7 @@ def main():
         sys.exit(f"model not found: {MODEL}\nset QWEN4_MODEL to the first shard of any Qwen4-35B-A3B GGUF (only its vocabulary is used)")
 
     long_script = text_msg(" ".join(f"t{i}" for i in range(150)))
-    srv = Server("main")
+    srv = Server("main", ["--mmproj", MODEL])   # the mock image encoder ignores the file
     small = Server("small", ["--ctx", "128", "--batch", "4", "--api-key", "secret", "--alias", "test-alias"],
                    env={"QW_MOCK_PROMPT_DELAY_MS": "100", "QW_MOCK_SCRIPT": long_script})
     small.headers = {"Authorization": "Bearer secret"}

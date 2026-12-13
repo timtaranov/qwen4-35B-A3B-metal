@@ -21,6 +21,8 @@ GGUF architecture `qwen4exp`; llama.cpp's `src/models/qwen4exp.cpp` was the refe
   which is the second shard of the model file.
 - The draft block takes the trunk's output and the embedding of the token just produced and
   predicts the token after it.
+- **Images** come from a separate encoder file (`mmproj`): a 27-block vision transformer whose
+  output rows, one per 32 × 32 pixels, take the place of token embeddings.
 
 ## How it works
 
@@ -57,6 +59,25 @@ GGUF architecture `qwen4exp`; llama.cpp's `src/models/qwen4exp.cpp` was the refe
   delta-net state cannot be rewound, so reuse works from snapshots (about 65 MB each, at most 16):
   one at each prompt end, one 8 tokens before it (the chat template rewrites the last tokens of a
   prompt on the next turn), and one about every 8K tokens of a long prompt.
+
+- **The image encoder** (`--mmproj`, `src/vision.mm`) has width 1,152, 16-pixel patches, learned
+  position embeddings resized to the image, 2-D rotary positions, a 2 × 2 patch merge and a
+  two-layer projector to the model width. It runs in one GPU command buffer per image with FP16
+  weights. The engine addresses the output rows through negative token ids, unique per distinct
+  image, so the prompt cache treats an image like any other run of tokens. The server keeps the
+  most recently used encoded images (keyed by a hash of the file bytes), so a conversation that
+  is resent does not encode its images again.
+- **Image rows in the language model.**
+  - *Positions.* The rotary embedding has three interleaved position axes (time, height, width),
+    equal for text. The rows of an image share one time position and take their row and column as
+    height and width; the image then advances the position counter by the larger of its two
+    sides, not by its token count. The engine therefore keeps a rotary position per token,
+    separate from the index into the attention cache.
+  - *Attention blocks* are still formed by sequence order, four cells at a time whatever their
+    positions; a block's pooled index key is rotated to the position of its first cell.
+  - *N-gram embeddings* see every image row as the `<|image_pad|>` token (`ple.image_token_id`),
+    both as the current token and as a predecessor of the text that follows.
+  - *The draft block* gets the image row as the embedding of that position.
 
 ## What sets the speed
 
@@ -98,19 +119,38 @@ the total is inflated; shares are what matters):
 | `src/weights.h`, `src/quant_tables.h` | GGUF weight formats: CPU decoders and conversion to the engine's row formats |
 | `src/gguf.*`, `src/tokenizer.*` | GGUF reader, BPE tokenizer |
 | `src/chat.*`, `src/sampler.*`, `src/server.*`, `src/main.cpp` | Template, sampling, HTTP API |
-| `src/qw_test.cpp` | Developer tool: timing, logit comparison, cache tests (`build/qw-test`) |
+| `src/vision.*`, `src/kernels_vision.metal` | Image decoding (ImageIO), resizing, and the image encoder |
+| `src/qw_test.cpp`, `src/vision_test.cpp` | Developer tools: timing, logit and embedding comparison, cache tests (`build/qw-test`, `build/vision-test`) |
 | `tools/cmp_dump.cpp` | Compares per-layer activation dumps (`QW_DUMP`) with llama.cpp's (`ref/tools/ref_dump.cpp`) |
 | `tests/` | Tokenizer, chat-template and server tests |
-| `ref/` | `ref_logits.cpp` runs llama.cpp on a token file for reference logits; test prompts |
+| `ref/` | `ref_logits.cpp` runs llama.cpp on a token file for reference logits, `ref_mtmd.cpp` on a prompt with images (and can dump its activations); test prompts |
 
 `QW_PROF=1` prints a per-stage time breakdown; `--verbose` logs batches and, at exit, how many
 drafts were accepted. `QW_ROUTE=dump` forces the expert choices from a reference dump.
+`QW_VPROF=1` gives the breakdown for the image encoder.
 
 ## Validation
 
 - **Layer by layer:** with the expert choices forced from llama.cpp's router logits, every dumped
   activation and the final logits agree with llama.cpp: 0.4% RMS at 52 tokens, 2% at 2.3K tokens
   (Q4_K_M). Both the batch path, the small-batch path and the generation path were checked.
+- **Image encoder:** against llama.cpp (`libmtmd`) on the same pixels, the output embeddings of a
+  300-token image differ by 2% RMS. This is the same encoder as Qwen3.8-27B's with another
+  output width; there llama.cpp's own GPU and CPU back ends differ by 3% on such an image,
+  because a few tokens carry very large activations and are sensitive to rounding. The BF16, F16
+  and F32 files give the same result.
+- **Image prompts,** on llama.cpp's embeddings with the expert choices forced (Q4_K_M):
+  - 319 tokens with one 300-token image: every dumped activation within 0.7%, logits 0.4%.
+  - 2,607 tokens with a 300-token image at the start and a 12-token image near the end, long
+    enough for block selection: activations within 2.5%, logits 1.3%, also when split into
+    batches of 64 or 128 tokens. The block scores of the indexer agree to 0.04–0.6%, and of the
+    512 blocks a token selects fewer than one differs on average.
+  - Generation path: evaluated one token at a time, the activations at an image row, at the first
+    text token after the image and at the prompt end agree to 0.3% through layer 7 (later layers
+    drift with the unforced expert choices, as for text).
+  - Unforced and with this encoder, the 319-token prompt gives llama.cpp's greedy continuation
+    for 24 tokens before the two part ways (logits 32% RMS, KL 0.07), in line with text prompts.
+  - Text prompts give bit-identical logits with and without the image code.
 - **Unforced,** at 2.3K tokens against llama.cpp on Metal:
 
   | File | Logit difference (RMS) | KL | Same greedy tokens |
@@ -129,7 +169,7 @@ drafts were accepted. `QW_ROUTE=dump` forces the expert choices from a reference
   when the same batches are replayed; an extension that goes through the small-batch path differs
   from a fresh full batch by rounding (KL below 0.001).
 - **Tokenizer, chat template, server:** compared with llama.cpp's tokenizer and a jinja2 rendering
-  of the model's template; 28 end-to-end server tests against a mock engine; multi-turn chat,
+  of the model's template; 29 end-to-end server tests against a mock engine; multi-turn chat,
   streaming, thinking off and tool calls were also run against the real model.
 
 To re-run the comparison:

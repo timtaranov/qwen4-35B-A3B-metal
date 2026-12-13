@@ -254,13 +254,17 @@ struct Out {
     std::vector<PromptPart> parts;
     void add(std::string_view s, bool is_input) {
         if (s.empty()) return;
-        if (!parts.empty() && parts.back().is_input == is_input) parts.back().text.append(s);
-        else parts.push_back({std::string(s), is_input});
+        if (!parts.empty() && !parts.back().image && parts.back().is_input == is_input) parts.back().text.append(s);
+        else parts.push_back({std::string(s), is_input, nullptr});
     }
+    void image(const ojson * item) { parts.push_back({"<|image_pad|>", false, item}); }
     void lit(std::string_view s) { add(s, false); }
     void in(std::string_view s) { add(s, true); }
     void append(Out && o) {
-        for (auto & p : o.parts) add(p.text, p.is_input);
+        for (auto & p : o.parts) {
+            if (p.image) parts.push_back(std::move(p));
+            else add(p.text, p.is_input);
+        }
     }
 };
 
@@ -378,8 +382,20 @@ const ojson & as_mapping(const ojson & v, const char * what) {
     return v;
 }
 
+// an image placeholder in rendered content: its byte offset and the content part it stands for
+struct MediaRef {
+    size_t off;
+    const ojson * item;
+};
+struct Media {
+    std::vector<MediaRef> images;   // of the content rendered last
+    bool has_av = false;            // a video or audio placeholder was rendered
+    bool stray_image = false;
+};
+
 // {%- macro render_content(content) -%}
-std::string render_content(Val content, bool & has_media) {
+std::string render_content(Val content, Media & media) {
+    media.images.clear();
     std::string out;
     if (is_none(content)) return out;
     if (content->is_string()) return content->get<std::string>();
@@ -395,14 +411,14 @@ std::string render_content(Val content, bool & has_media) {
             Val text = attr(&item, "text");
             if (truthy(text)) out += py_str(text);
         } else if (str_eq(type, "image") || str_eq(type, "image_url")) {
+            media.images.push_back({out.size(), &item});
             out += kImage;
-            has_media = true;
         } else if (str_eq(type, "video") || str_eq(type, "video_url")) {
             out += kVideo;
-            has_media = true;
+            media.has_av = true;
         } else if (str_eq(type, "audio") || str_eq(type, "audio_url")) {
             out += kAudio;
-            has_media = true;
+            media.has_av = true;
         } else {
             throw ChatError("Unexpected content part type " + py_str(type) +
                             ". Supported types are text, image, image_url, video, video_url, audio and audio_url.");
@@ -517,7 +533,21 @@ std::vector<PromptPart> render_chat_parts(const ojson & request, RenderInfo * in
     Val reasoning_effort = attr(&request, "reasoning_effort");
     Val preserve_thinking = attr(&request, "preserve_thinking");
     Out out;
-    bool has_media = false;
+    Media media;
+    // message content: request text, except for the image placeholders the template wrote (the same characters
+    // typed by the user stay text)
+    auto emit_content = [&out, &media](const std::string & content) {
+        const std::string_view c = content;
+        size_t cur = 0;
+        for (const MediaRef & m : media.images) {
+            out.in(c.substr(cur, m.off - cur));
+            out.lit("<|vision_start|>");
+            out.image(m.item);
+            out.lit("<|vision_end|>");
+            cur = m.off + strlen(kImage);
+        }
+        out.in(c.substr(cur));
+    };
 
     // {%- set enable_thinking = enable_thinking | default(none) -%}
     if (!is_none(enable_thinking) && !enable_thinking->is_boolean())
@@ -631,9 +661,14 @@ std::vector<PromptPart> render_chat_parts(const ojson & request, RenderInfo * in
         Val role = attr(&message, "role");
         const bool system = str_eq(role, "system") || str_eq(role, "developer");
         if (system || str_eq(role, "user")) {
-            std::string content = render_content(attr(&message, "content"), has_media);
+            std::string content = render_content(attr(&message, "content"), media);
             out.lit(system ? "<|im_start|>system\n" : "<|im_start|>user\n");
-            out.in(content);
+            if (system) {
+                if (!media.images.empty()) media.stray_image = true;
+                out.in(content);
+            } else {
+                emit_content(content);
+            }
             out.lit("<|im_end|>\n");
         } else if (str_eq(role, "assistant")) {
             std::string reasoning;
@@ -644,7 +679,8 @@ std::vector<PromptPart> render_chat_parts(const ojson & request, RenderInfo * in
             } else if (Val r2 = attr(&message, "reasoning")) {
                 reasoning = py_strip(render_reasoning(r2));
             }
-            std::string content = py_strip(render_content(attr(&message, "content"), has_media));
+            std::string content = py_strip(render_content(attr(&message, "content"), media));
+            if (!media.images.empty()) media.stray_image = true;
             out.lit("<|im_start|>assistant\n<think>");
             out.in(reasoning);
             out.lit("</think>");
@@ -653,9 +689,9 @@ std::vector<PromptPart> render_chat_parts(const ojson & request, RenderInfo * in
             if (truthy(tool_calls)) render_tool_calls(tool_calls, out);
             out.lit("<|im_end|>\n");
         } else if (str_eq(role, "tool")) {
-            std::string content = render_content(attr(&message, "content"), has_media);
+            std::string content = render_content(attr(&message, "content"), media);
             out.lit("<|im_start|>tool\n");
-            out.in(content);
+            emit_content(content);
             out.lit("\n<|im_end|>\n");
         } else {
             throw ChatError("Unexpected message role " + py_str(role) + ". Supported roles are system, developer, user, assistant and tool.");
@@ -670,7 +706,8 @@ std::vector<PromptPart> render_chat_parts(const ojson & request, RenderInfo * in
     }
     if (info) {
         info->thinking_open = thinking_open;
-        info->has_media = has_media;
+        info->has_av = media.has_av;
+        info->stray_image = media.stray_image;
     }
     return std::move(out.parts);
 }

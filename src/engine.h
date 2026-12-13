@@ -35,6 +35,18 @@ public:
 
     virtual int n_vocab() const = 0;   // number of logits (unpadded vocabulary)
     virtual int max_ctx() const = 0;
+    virtual int n_embd() const = 0;    // width of an input embedding
+
+    // Image input.  A prompt may contain image tokens: image_token(image, row) stands for row `row` of the image
+    // embedding (see vision.h) that was registered with set_image().  The prompt cache compares these ids like any
+    // other token, so an id must never be reused for different content.  Rows of an image must appear in order;
+    // they get the model's 2-D rotary positions (all rows share one time step, and the image advances the
+    // position counter by max(nx, ny)).
+    static const int kMaxImages = 262144, kMaxImageRows = 8192;
+    static int32_t image_token(int image, int row) { return -1 - (image * kMaxImageRows + row); }
+    static bool is_image_token(int32_t t) { return t < 0; }
+    virtual void set_image(int image, int nx, int ny, std::vector<float> rows) = 0;   // nx * ny rows of n_embd() floats
+    virtual void drop_image(int image) = 0;                  // tokens of the image must not be evaluated after this
 
     // Make the model state correspond to exactly `tokens` (must be non-empty), reusing the longest
     // prefix shared with the current state.  `progress(done, total)` is called between batches with
