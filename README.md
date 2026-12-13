@@ -98,6 +98,13 @@ a token reads a few rows of it.
 - Memory use is about the size of the first shard plus 2–5 GB (an estimate, not a measured process
   size). It grows with the conversation: about 27 KB per token of context (2.7 GB at 100K tokens)
   and up to 1 GB of prompt-cache snapshots.
+- `--engram FILE` (or `$QWEN4_ENGRAM`) takes the n-gram embedding table from another file instead
+  of the second shard, which then need not be present. The model repository has the table on its
+  own in several precisions (`engram/Qwen4-35B-A3B-engram-BF16.gguf_file`, 41 GB, is the lossless
+  one; Q4_K_M comes with the 12 GB IQ4_NL table, whose rows are 7.6% RMS off). BF16, Q8_0 and
+  IQ4_NL tables load; Q5_1 does not. A larger table costs disk space but hardly any memory or
+  speed, because only the rows that are read get paged in. It works like llama.cpp's `--ple`,
+  which is accepted as another name for the option.
 - The files above contain the model's draft block. `--mtp-model` takes it from another GGUF
   instead (for example `Qwen4-35B-A3B-mtp-Q8_0.gguf`); that is only useful for a file without one.
 
@@ -107,6 +114,7 @@ a token reads a few rows of it.
 |---|---|---|
 | `--model PATH` | see above | First shard of the model file |
 | `--mtp-model PATH` | none | Take the draft block from this GGUF |
+| `--engram FILE` | none | Take the n-gram embedding table from this GGUF instead of the second shard |
 | `--mmproj PATH` | none | Image encoder of the model: accept images in chat requests |
 | `--image-max-tokens N` | 2116 | Scale larger images down to N tokens (4–4096); more tokens keep more detail |
 | `--image-min-tokens N` | 8 | Scale smaller images up to N tokens |

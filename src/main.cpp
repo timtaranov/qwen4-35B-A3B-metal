@@ -55,6 +55,9 @@ void usage(const char * prog, const std::string & default_model) {
            "                   (default 3; drafts are verified, so the output is the same for any N)\n"
            "  --mtp-model FILE take the draft (MTP) block from this GGUF instead of the model file\n"
            "                   (e.g. Qwen4-35B-A3B-mtp-Q8_0.gguf; the model files tested include one)\n"
+           "  --engram FILE    take the n-gram embedding table from this GGUF instead of the model's second file\n"
+           "                   (e.g. Qwen4-35B-A3B-engram-BF16.gguf_file).  Without it: $QWEN4_ENGRAM, else the\n"
+           "                   second file\n"
            "  --mmproj PATH    image encoder of the model (e.g. Qwen4-35B-A3B-mmproj-BF16.gguf): accept images in\n"
            "                   chat requests.  Without it: $QWEN4_MMPROJ, else image input is refused\n"
            "  --image-max-tokens N\n"
@@ -131,6 +134,8 @@ int main(int argc, char ** argv) {
             int_value(eopt.keep_warm_s, 0);
         } else if (arg == "--mtp-model") {
             eopt.mtp_model = value();
+        } else if (arg == "--engram" || arg == "--ple") {
+            eopt.engram = value();
         } else if (arg == "--mmproj") {
             mmproj = value();
         } else if (arg == "--image-max-tokens") {
@@ -182,6 +187,15 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
+    if (eopt.engram.empty()) {
+        const char * env = getenv("QWEN4_ENGRAM");
+        if (env && *env) eopt.engram = env;
+    }
+    if (!eopt.engram.empty() && access(eopt.engram.c_str(), R_OK) != 0) {
+        fprintf(stderr, "error: cannot read n-gram embedding table file %s\n", eopt.engram.c_str());
+        return 1;
+    }
+
     if (mmproj.empty()) {
         const char * env = getenv("QWEN4_MMPROJ");
         if (env && *env) mmproj = env;
@@ -210,6 +224,7 @@ int main(int argc, char ** argv) {
                 return 1;
             }
         }
+        if (!eopt.engram.empty()) fprintf(stderr, "n-gram embedding table: %s\n", eopt.engram.c_str());
         fprintf(stderr, "model ready: vocab %d, context %d tokens%s\n", engine->n_vocab(), engine->max_ctx(), vision ? ", image input on" : "");
         return qw::run_server(*engine, tokenizer, gguf, sopt, vision.get());
     } catch (const std::exception & e) {

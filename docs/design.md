@@ -123,7 +123,7 @@ the total is inflated; shares are what matters):
 | `src/qw_test.cpp`, `src/vision_test.cpp` | Developer tools: timing, logit and embedding comparison, cache tests (`build/qw-test`, `build/vision-test`) |
 | `tools/cmp_dump.cpp` | Compares per-layer activation dumps (`QW_DUMP`) with llama.cpp's (`ref/tools/ref_dump.cpp`) |
 | `tests/` | Tokenizer, chat-template and server tests |
-| `ref/` | `ref_logits.cpp` runs llama.cpp on a token file for reference logits, `ref_mtmd.cpp` on a prompt with images (and can dump its activations); test prompts |
+| `ref/` | `ref_logits.cpp` runs llama.cpp on a token file for reference logits (`REF_SHARDS=file` adds a separate n-gram table), `ref_mtmd.cpp` on a prompt with images (and can dump its activations); test prompts |
 
 `QW_PROF=1` prints a per-stage time breakdown; `--verbose` logs batches and, at exit, how many
 drafts were accepted. `QW_ROUTE=dump` forces the expert choices from a reference dump.
@@ -151,6 +151,12 @@ drafts were accepted. `QW_ROUTE=dump` forces the expert choices from a reference
   - Unforced and with this encoder, the 319-token prompt gives llama.cpp's greedy continuation
     for 24 tokens before the two part ways (logits 32% RMS, KL 0.07), in line with text prompts.
   - Text prompts give bit-identical logits with and without the image code.
+- **Separate n-gram table** (`--engram`, BF16 table with the Q4_K_M weights), against llama.cpp
+  loading the same two files: the embedding rows are bit-identical, and with the expert choices
+  forced every dumped activation agrees to 0.6% and the final hidden state to 0.4% (52 tokens).
+  With the bundled IQ4_NL table instead, the rows are 7.6% off and the final hidden state 3.4%.
+  Left free at 2.3K tokens, all four pairings of table and engine give the same next token and
+  differ by 10–27% RMS, so the effect of the table is inside the spread described below.
 - **Unforced,** at 2.3K tokens against llama.cpp on Metal:
 
   | File | Logit difference (RMS) | KL | Same greedy tokens |
