@@ -20,3 +20,4 @@ ref/data/*.ref
 ref/data/p_long.*
 ref/data/p_38k.*
 ref/data/p_40k.*
+ref/tools/ref_mtmd

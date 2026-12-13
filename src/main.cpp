@@ -3,6 +3,7 @@
 #include "gguf.h"
 #include "server.h"
 #include "tokenizer.h"
+#include "vision.h"
 
 #include <climits>
 #include <cstdio>
@@ -54,6 +55,13 @@ void usage(const char * prog, const std::string & default_model) {
            "                   (default 3; drafts are verified, so the output is the same for any N)\n"
            "  --mtp-model FILE take the draft (MTP) block from this GGUF instead of the model file\n"
            "                   (e.g. Qwen4-35B-A3B-mtp-Q8_0.gguf; the model files tested include one)\n"
+           "  --mmproj PATH    image encoder of the model (e.g. Qwen4-35B-A3B-mmproj-BF16.gguf): accept images in\n"
+           "                   chat requests.  Without it: $QWEN4_MMPROJ, else image input is refused\n"
+           "  --image-max-tokens N\n"
+           "                   larger images are scaled down to at most N tokens, 4-4096 (default 2116; one token\n"
+           "                   covers 32 x 32 pixels)\n"
+           "  --image-min-tokens N\n"
+           "                   smaller images are scaled up to at least N tokens (default 8)\n"
            "  --keep-wired S   keep GPU memory wired for S seconds after the last request, 0 = forever\n"
            "                   (default: 1800; the first request after that pays ~0.5 s to re-map)\n"
            "  --keep-warm S    keep the GPU out of its idle power state for S seconds after the last\n"
@@ -81,6 +89,8 @@ int main(int argc, char ** argv) {
     std::string model;
     qw::EngineOptions eopt;
     qw::ServerOptions sopt;
+    qw::VisionOptions vopt;
+    std::string mmproj;
 
     for (int i = 1; i < argc; i++) {
         const std::string arg = argv[i];
@@ -121,6 +131,20 @@ int main(int argc, char ** argv) {
             int_value(eopt.keep_warm_s, 0);
         } else if (arg == "--mtp-model") {
             eopt.mtp_model = value();
+        } else if (arg == "--mmproj") {
+            mmproj = value();
+        } else if (arg == "--image-max-tokens") {
+            int_value(vopt.max_tokens, 4);
+            if (vopt.max_tokens > 4096) {
+                fprintf(stderr, "error: --image-max-tokens must be 4-4096\n");
+                return 2;
+            }
+        } else if (arg == "--image-min-tokens") {
+            int_value(vopt.min_tokens, 1);
+            if (vopt.min_tokens > 4096) {
+                fprintf(stderr, "error: --image-min-tokens must be 1-4096\n");
+                return 2;
+            }
         } else if (arg == "--draft") {
             int_value(eopt.draft, 0);
             if (eopt.draft > 3) eopt.draft = 3;
@@ -131,6 +155,7 @@ int main(int argc, char ** argv) {
         } else if (arg == "--verbose" || arg == "-v") {
             eopt.verbose = true;
             sopt.verbose = true;
+            vopt.verbose = true;
         } else {
             fprintf(stderr, "error: unknown argument: %s\n\n", arg.c_str());
             usage(argv[0], default_model);
@@ -157,6 +182,19 @@ int main(int argc, char ** argv) {
         return 1;
     }
 
+    if (mmproj.empty()) {
+        const char * env = getenv("QWEN4_MMPROJ");
+        if (env && *env) mmproj = env;
+    }
+    if (!mmproj.empty() && access(mmproj.c_str(), R_OK) != 0) {
+        fprintf(stderr, "error: cannot read image encoder file %s\n", mmproj.c_str());
+        return 1;
+    }
+    if (vopt.min_tokens > vopt.max_tokens) {
+        fprintf(stderr, "error: --image-min-tokens is larger than --image-max-tokens\n");
+        return 2;
+    }
+
     try {
         char resolved[PATH_MAX];
         if (realpath(model.c_str(), resolved)) model = resolved;
@@ -164,8 +202,16 @@ int main(int argc, char ** argv) {
         qw::GGUF gguf(model);
         qw::Tokenizer tokenizer(gguf);
         std::unique_ptr<qw::Engine> engine = qw::Engine::create(gguf, eopt);
-        fprintf(stderr, "model ready: vocab %d, context %d tokens\n", engine->n_vocab(), engine->max_ctx());
-        return qw::run_server(*engine, tokenizer, gguf, sopt);
+        std::unique_ptr<qw::Vision> vision;
+        if (!mmproj.empty()) {
+            vision = qw::Vision::create(mmproj, vopt);
+            if (vision->dim() != engine->n_embd()) {
+                fprintf(stderr, "error: the image encoder %s does not match this model (width %d, model %d)\n", mmproj.c_str(), vision->dim(), engine->n_embd());
+                return 1;
+            }
+        }
+        fprintf(stderr, "model ready: vocab %d, context %d tokens%s\n", engine->n_vocab(), engine->max_ctx(), vision ? ", image input on" : "");
+        return qw::run_server(*engine, tokenizer, gguf, sopt, vision.get());
     } catch (const std::exception & e) {
         fprintf(stderr, "error: %s\n", e.what());
         return 1;

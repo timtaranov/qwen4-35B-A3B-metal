@@ -10,6 +10,7 @@
 //   QW_MOCK_PROMPT_DELAY_MS   delay per prompt batch (ms)
 // logits() strongly favours the next scripted token (50 vs 0 everywhere else).
 #include "engine.h"
+#include "vision.h"
 
 #include "gguf.h"
 #include "tokenizer.h"
@@ -45,6 +46,9 @@ public:
 
     int n_vocab() const override { return tok_.n_vocab(); }
     int max_ctx() const override { return opt_.max_ctx; }
+    int n_embd() const override { return 8; }
+    void set_image(int, int, int, std::vector<float>) override {}
+    void drop_image(int) override {}
 
     bool set_prompt(const std::vector<int32_t> & tokens, const std::function<bool(int, int)> & progress) override {
         Guard g(busy_);
@@ -112,7 +116,9 @@ private:
     };
 
     void load_script() {
-        std::string prompt = tok_.decode(seq_, /*render_special=*/true);
+        std::vector<int32_t> text;   // the prompt without image rows
+        for (int32_t t : seq_) if (!is_image_token(t)) text.push_back(t);
+        std::string prompt = tok_.decode(text, /*render_special=*/true);
         std::string script;
         const std::string open = "[[MOCK:", close = ":MOCK]]";
         size_t b = prompt.rfind(open);
@@ -150,5 +156,27 @@ std::unique_ptr<Engine> Engine::create(const GGUF & gguf, const EngineOptions & 
     fprintf(stderr, "*** MOCK ENGINE: scripted output, no model is evaluated ***\n");
     return std::make_unique<MockEngine>(gguf, opt);
 }
+
+// TEST-ONLY image encoder: an "image file" is the text "MOCKIMG <width>x<height>"; a token covers 32 x 32 pixels.
+namespace {
+class MockVision : public Vision {
+public:
+    int dim() const override { return 8; }
+    int n_tokens(int w, int h) const override { return ((w + 31) / 32) * ((h + 31) / 32); }
+    ImageEmbedding encode(const uint8_t *, int w, int h) override {
+        ImageEmbedding e;
+        e.nx = (w + 31) / 32; e.ny = (h + 31) / 32; e.dim = 8;
+        e.data.assign((size_t) e.nx * e.ny * 8, 0.0f);
+        return e;
+    }
+    std::vector<uint8_t> decode(const uint8_t * data, size_t len, int * w, int * h) const override {
+        const std::string s((const char *) data, len);
+        if (sscanf(s.c_str(), "MOCKIMG %dx%d", w, h) != 2 || *w <= 0 || *h <= 0 || *w > 4096 || *h > 4096) throw std::runtime_error("could not decode the image");
+        return std::vector<uint8_t>((size_t) *w * *h * 3, 0);
+    }
+};
+}  // namespace
+
+std::unique_ptr<Vision> Vision::create(const std::string &, const VisionOptions &) { return std::make_unique<MockVision>(); }
 
 }  // namespace qw

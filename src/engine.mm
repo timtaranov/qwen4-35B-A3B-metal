@@ -92,9 +92,10 @@ struct HParams {
     int NE = 0, NU = 0, FE = 0, FS = 0, IH = 0, ID = 0, KP = 0, TOPP = 0;
     int nLayers = 0, vocab = 0, ropeDims = 0;
     float eps = 1e-6f, ropeBase = 10000.0f;
+    int ropeSec[3] = {11, 11, 10};   // rotary pairs that turn with the time / height / width position
     // n-gram hash embeddings
     int pleLayer = -1, pleGram = 0, plePer = 0, pleHeads = 0, pleDim = 0, pleKern = 0;
-    int64_t pleEos = 0;
+    int64_t pleEos = 0, pleImage = 0;   // pleImage: the token the hash embeddings see at an image row
     std::vector<uint64_t> pleMul, pleOff, pleVoc;
 };
 
@@ -141,6 +142,9 @@ public:
 
     int n_vocab() const override { return hp.vocab; }
     int max_ctx() const override { return opt.max_ctx; }
+    int n_embd() const override { return hp.D; }
+    void set_image(int image, int nx, int ny, std::vector<float> rows) override;
+    void drop_image(int image) override;
     bool set_prompt(const std::vector<int32_t> & tokens, const std::function<bool(int, int)> & progress) override;
     void append(int32_t token) override;
     const float * logits() override { return (const float *) bLogits.contents + (size_t) curRow * hp.vocab; }
@@ -162,6 +166,7 @@ private:
     bool hasMtp = false;
     std::vector<int32_t> routeEx;
     std::map<int, std::vector<float>> routeRef;   // QW_ROUTE: expert choices of a reference dump, per layer
+    int fwdPos0 = 0;                              // sequence index of the first token of the pass in progress
 
     // ---- dispatch helpers
     void begin();
@@ -194,7 +199,15 @@ private:
     void embed_rows(const int32_t * toks, int n, float * dst);
     void ple_rows(const int32_t * toks, int n, int pos0, float * dst);
     int32_t tok_at(const int32_t * toks, int pos0, int p) const { return p >= pos0 ? toks[p - pos0] : p >= 0 ? seq[p] : -1; }
-    void fill_rope(float * r, int pos0, int n, int step);
+    void fill_rope(const int32_t * toks, int pos0, int n);
+    // images and rotary positions
+    struct Image { int nx = 0, ny = 0; std::shared_ptr<const std::vector<float>> rows; };
+    std::mutex imgMu;
+    std::map<int, Image> images;
+    struct RPos { int32_t t, h, w, after; };   // rotary position of a token; `after`: the counter once its item is complete
+    std::vector<RPos> spos;                    // one per token of seq
+    void positions(const int32_t * toks, int n, int idx0, RPos * out);
+    void seq_push(const int32_t * toks, int n);
     void expand(const Mat & M, id<MTLBuffer> dst, size_t dstOff, uint32_t rFrom = 0, uint32_t rCount = 0, uint32_t dstRow0 = 0,
                 uint32_t blk = 0, uint32_t blkStride = 0);
     B fp32(const Mat & M);
@@ -484,6 +497,12 @@ void EngineImpl::load_hparams(const GGUF & g) {
     hp.ID = (int) g.u64(key("attention.indexer.key_length"));
     hp.ropeDims = (int) g.u64(key("rope.dimension_count"));
     hp.ropeBase = (float) g.f64(key("rope.freq_base"));
+    if (g.has(key("rope.dimension_sections"))) {
+        const std::vector<int64_t> sec = g.int_array(key("rope.dimension_sections"));
+        if (sec.size() < 3 || sec[0] + sec[1] + sec[2] != hp.ropeDims / 2 || (sec.size() > 3 && sec[3] != 0))
+            throw std::runtime_error("engine: unexpected rope.dimension_sections");
+        for (int i = 0; i < 3; ++i) hp.ropeSec[i] = (int) sec[i];
+    }
     hp.eps = (float) g.f64(key("attention.layer_norm_rms_epsilon"));
     const int nextn = (int) g.u64(key("nextn_predict_layers"), 0);
     const int nBlocks = (int) g.u64(key("block_count"));
@@ -513,6 +532,8 @@ void EngineImpl::load_hparams(const GGUF & g) {
     hp.pleDim = (int) g.u64(key("embedding_length_per_layer_input"));
     hp.pleKern = (int) g.u64(key("ple.conv_kernel"));
     hp.pleEos = (int64_t) g.u64(key("ple.eos_token_id"));
+    hp.pleImage = (int64_t) g.u64(key("ple.image_token_id"), 0);
+    if (hp.pleImage == 0) hp.pleImage = hp.pleEos;
     for (int64_t v : g.int_array(key("ple.layer_multipliers"))) hp.pleMul.push_back((uint64_t) v);
     for (int64_t v : g.int_array(key("ple.head_offsets"))) hp.pleOff.push_back((uint64_t) v);
     for (int64_t v : g.int_array(key("ple.head_vocab_sizes"))) hp.pleVoc.push_back((uint64_t) v);
@@ -854,6 +875,7 @@ void EngineImpl::reset() {
     flush(true);
     ckpts.clear();
     seq.clear();
+    spos.clear();
     pending = false;
     gdnPos = 0;
     mtpPos = 0;
@@ -893,11 +915,83 @@ void EngineImpl::embed_rows(const int32_t * toks, int n, float * dst) {
     const uint32_t type = tokEmbd->type;
     const uint32_t d = D;
     const int vocab = hp.vocab;
+    // rows of image embeddings are used as they are
+    std::vector<const float *> rowv(n, nullptr);
+    std::vector<std::shared_ptr<const std::vector<float>>> hold;
+    {
+        std::lock_guard<std::mutex> lk(imgMu);
+        for (int i = 0; i < n; ++i) {
+            if (toks[i] >= 0) continue;
+            const int code = -1 - toks[i], image = code / kMaxImageRows, row = code % kMaxImageRows;
+            auto it = images.find(image);
+            if (it == images.end() || (size_t) (row + 1) * d > it->second.rows->size())
+                throw std::runtime_error("engine: the prompt refers to an image that is not loaded");
+            hold.push_back(it->second.rows);
+            rowv[i] = it->second.rows->data() + (size_t) row * d;
+        }
+    }
+    const float * const * imgRow = rowv.data();
     dispatch_apply(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
         const int32_t t = toks[i];
+        if (t < 0 && imgRow[i]) { memcpy(dst + i * d, imgRow[i], d * 4); return; }
         if (t < 0 || t >= vocab) { memset(dst + i * d, 0, d * 4); return; }
         dequant_range(type, base, (size_t) t * d, (size_t) (t + 1) * d, dst + i * d);
     });
+}
+
+void EngineImpl::set_image(int image, int nx, int ny, std::vector<float> rows) {
+    if (image < 0 || image >= kMaxImages || nx <= 0 || ny <= 0 || (size_t) nx * ny > (size_t) kMaxImageRows || rows.size() != (size_t) nx * ny * D)
+        throw std::runtime_error("engine: bad image embedding");
+    std::lock_guard<std::mutex> lk(imgMu);
+    images[image] = Image{nx, ny, std::make_shared<const std::vector<float>>(std::move(rows))};
+}
+
+void EngineImpl::drop_image(int image) {
+    std::lock_guard<std::mutex> lk(imgMu);
+    images.erase(image);
+}
+
+// Rotary positions of n tokens at sequence indices idx0...  Tokens already in the sequence keep the positions
+// they were given; later ones continue from its end (indices past the end are preceded by text tokens: drafts).
+// A text token takes one position.  The rows of an image share the time position p of its first row, row r is at
+// height p + r / nx and width p + r % nx, and the image takes max(nx, ny) positions.
+void EngineImpl::positions(const int32_t * toks, int n, int idx0, RPos * out) {
+    const int have = (int) seq.size();
+    int32_t prevTok = 0;
+    RPos prev{0, 0, 0, 0};
+    if (have > 0 && idx0 > 0) {
+        const int last = std::min(idx0, have) - 1;
+        prevTok = seq[last];
+        prev = spos[last];
+        const int gap = idx0 - have;                 // text tokens between the sequence end and idx0
+        if (gap > 0) { const int32_t p = prev.after + gap - 1; prev = RPos{p, p, p, p + 1}; prevTok = 0; }
+    }
+    std::lock_guard<std::mutex> lk(imgMu);
+    for (int i = 0; i < n; ++i) {
+        const int idx = idx0 + i;
+        if (idx < have) { out[i] = spos[idx]; prevTok = seq[idx]; prev = out[i]; continue; }
+        const int32_t t = toks[i];
+        RPos p;
+        if (t >= 0) {
+            p = RPos{prev.after, prev.after, prev.after, prev.after + 1};
+        } else {
+            const int code = -1 - t, image = code / kMaxImageRows, row = code % kMaxImageRows;
+            auto it = images.find(image);
+            if (it == images.end()) throw std::runtime_error("engine: the prompt refers to an image that is not loaded");
+            const int nx = it->second.nx, ny = it->second.ny;
+            const bool cont = prevTok < 0 && (-1 - prevTok) / kMaxImageRows == image && (-1 - prevTok) % kMaxImageRows == row - 1;
+            const int32_t base = cont ? prev.t : prev.after;
+            p = RPos{base, base + row / nx, base + row % nx, base + std::max(nx, ny)};
+        }
+        out[i] = p; prev = p; prevTok = t;
+    }
+}
+
+void EngineImpl::seq_push(const int32_t * toks, int n) {
+    std::vector<RPos> p(n);
+    positions(toks, n, (int) seq.size(), p.data());
+    seq.insert(seq.end(), toks, toks + n);
+    spos.insert(spos.end(), p.begin(), p.end());
 }
 
 // n-gram hash embeddings: for every token, pleHeads table rows chosen by hashes of the token and its
@@ -908,13 +1002,16 @@ void EngineImpl::ple_rows(const int32_t * toks, int n, int pos0, float * dst) {
     const size_t pd = hp.pleDim;
     const HParams * h = &hp;
     dispatch_apply(n, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+        // an image row counts as the image token
         int64_t ctx[4];
-        ctx[0] = toks[i];
+        ctx[0] = toks[i] < 0 ? h->pleImage : toks[i];
         bool cut = false;
         for (int s = 1; s < h->pleGram; ++s) {
             // an end-of-sequence token or the sequence start cuts the context: it and everything older read as EOS
-            const int64_t t = cut ? -1 : tok_at(toks, pos0, pos0 + (int) i - s);
-            cut = cut || t < 0 || t == h->pleEos;
+            const int p = pos0 + (int) i - s;
+            int64_t t = cut || p < 0 ? -1 : tok_at(toks, pos0, p);
+            if (p >= 0 && t < 0) t = h->pleImage;
+            cut = cut || p < 0 || t == h->pleEos;
             ctx[s] = cut ? h->pleEos : t;
         }
         for (int g = 2; g <= h->pleGram; ++g) {
@@ -929,17 +1026,39 @@ void EngineImpl::ple_rows(const int32_t * toks, int n, int pos0, float * dst) {
     });
 }
 
-// rotary table: 32 x (cos, sin) for positions pos0, pos0 + step, ..
-void EngineImpl::fill_rope(float * r, int pos0, int n, int step) {
-    const int half = hp.ropeDims / 2;
+// Rotary tables, 32 x (cos, sin) per row: bRope for the n tokens at sequence indices pos0.., bRopeP for the
+// blocks of KP tokens that they complete (a pooled key turns with the position of the block's first token).
+// Pair i turns with the time, height or width position (i % 3, interleaved; all equal for text).
+void EngineImpl::fill_rope(const int32_t * toks, int pos0, int n) {
+    const int half = hp.ropeDims / 2, KP = hp.KP;
     double freq[64];
     for (int i = 0; i < half; ++i) freq[i] = pow((double) hp.ropeBase, -(double) i / half);
-    for (int t = 0; t < n; ++t)
-        for (int i = 0; i < half; ++i) {
-            const double th = (double) (pos0 + (double) t * step) * freq[i];
-            r[(size_t) t * 2 * half + 2 * i] = (float) cos(th);
-            r[(size_t) t * 2 * half + 2 * i + 1] = (float) sin(th);
+    std::vector<RPos> rp(n);
+    positions(toks, n, pos0, rp.data());
+    const int b0 = pos0 / KP, b1 = (pos0 + n) / KP;
+    std::vector<RPos> pp(b1 - b0);
+    for (int b = b0; b < b1; ++b) {
+        const int j = b * KP, have = (int) seq.size();
+        if (j >= pos0) pp[b - b0] = rp[j - pos0];
+        else if (j < have) pp[b - b0] = spos[j];
+        else {                                           // a draft before this pass: text
+            const int32_t p = (have ? spos[have - 1].after : 0) + j - have;
+            pp[b - b0] = RPos{p, p, p, p + 1};
         }
+    }
+    const HParams * h = &hp;
+    auto table = [&](float * r, const std::vector<RPos> & v) {
+        for (size_t t = 0; t < v.size(); ++t)
+            for (int i = 0; i < half; ++i) {
+                const int ax = i % 3;
+                const int32_t pos = ax == 1 && i < 3 * h->ropeSec[1] ? v[t].h : ax == 2 && i < 3 * h->ropeSec[2] ? v[t].w : v[t].t;
+                const double th = (double) pos * freq[i];
+                r[t * 2 * half + 2 * i] = (float) cos(th);
+                r[t * 2 * half + 2 * i + 1] = (float) sin(th);
+            }
+    };
+    table((float *) bRope.contents, rp);
+    table((float *) bRopeP.contents, pp);
 }
 
 // rows [rFrom, rFrom + rCount) of a matrix -> FP16 rows of dst.  Source row rFrom + i goes to row
@@ -1211,7 +1330,7 @@ void EngineImpl::experts(const LayerW & L, int N, int il) {
     int32_t * exP = ex.data();
     const size_t per = 64;
     const float * forced = nullptr;
-    if (dumpF && routeRef.count(il) && routeRef[il].size() == (size_t) N * NE) forced = routeRef[il].data();
+    if (dumpF && routeRef.count(il) && routeRef[il].size() >= (size_t) (fwdPos0 + N) * NE) forced = routeRef[il].data() + (size_t) fwdPos0 * NE;
     dispatch_apply(((size_t) N + per - 1) / per, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t ci) {
         std::vector<int32_t> ix(NE);
         for (size_t n = ci * per; n < std::min((size_t) N, (ci + 1) * per); ++n) {
@@ -1361,6 +1480,7 @@ void EngineImpl::layer(const LayerW & L, int il, const int32_t * toks, int N, in
 // the delta-net state first replays the accepted tokens of the previous pass (gdnPos .. pos0 - 1).
 void EngineImpl::forward(const int32_t * toks, int N, int pos0, bool wantLogits, bool decode, int nTrue, int snapN) {
     ensure_kv(pos0 + N);
+    fwdPos0 = pos0;
     dec = decode;
     snapAt = decode ? 0 : snapN;
     passR = dec ? pos0 - gdnPos : 0;
@@ -1381,8 +1501,7 @@ void EngineImpl::forward(const int32_t * toks, int N, int pos0, bool wantLogits,
         });
     }
     ple_rows(toks, N, pos0, (float *) bPleF.contents);
-    fill_rope((float *) bRope.contents, pos0, N, 1);
-    fill_rope((float *) bRopeP.contents, pos0 / hp.KP * hp.KP, (pos0 + N) / hp.KP - pos0 / hp.KP, hp.KP);
+    fill_rope(toks, pos0, N);
     pending = false;
     prof("embed");
     if (dumpF) dump("ple_embd", -1, B(bPleF), D, D, N, false);
@@ -1532,6 +1651,7 @@ bool EngineImpl::restore_checkpoint(int maxPos, bool needLogits) {
         if (p >= 0) memcpy(PH + (size_t) (p & (PSLOTS - 1)) * W, c.ple.data() + (size_t) j * W, (size_t) W * 4);
     }
     seq.resize(c.pos);
+    spos.resize(c.pos);
     gdnPos = c.pos;
     mtpPos = c.pos;
     passPos = c.pos - 1; passN = 1; curRow = 0;
@@ -1555,8 +1675,7 @@ int32_t EngineImpl::mtp_run(const float * h, const int32_t * toks, int n, int po
     tag = "mtp";
     embed_rows(toks, n, (float *) bMEmb.contents);
     memmove(bMHin.contents, h, (size_t) n * W * 4);
-    fill_rope((float *) bRope.contents, pos0, n, 1);
-    fill_rope((float *) bRopeP.contents, pos0 / hp.KP * hp.KP, (pos0 + n) / hp.KP - pos0 / hp.KP, hp.KP);
+    fill_rope(toks, pos0, n);
     MtpInArgs ia{(uint32_t) n, hp.eps, 0, 0};
     groups("d_mtp_in", ia, {B(bMEmb), B(bMHin), B(bMHin), B(M.small, M.oEN * 4), B(M.small, M.oHN * 4), B(bMX)}, hp.HC, n, D / 4);
     for (int i = 0; i < n; ++i)
@@ -1725,7 +1844,7 @@ bool EngineImpl::set_prompt(const std::vector<int32_t> & tokens, const std::func
             forward(tk, n, pos, last, false, n, last && n > TAIL ? n - TAIL : 0);
         }
         dumpF = df;
-        seq.insert(seq.end(), tk, tk + n);
+        seq_push(tk, n);
         if (viaDecode) mtp_catch_up(nullptr, false);
         done += n;
         prof_report(viaDecode ? "decode (prompt tail)" : "prefill batch", n);
@@ -1743,6 +1862,7 @@ bool EngineImpl::set_prompt(const std::vector<int32_t> & tokens, const std::func
 
 void EngineImpl::append(int32_t token) {
     if ((int) seq.size() >= opt.max_ctx) throw std::runtime_error("engine: context is full");
+    if (token < 0 || token >= hp.vocab) throw std::runtime_error("engine: append() takes vocabulary tokens only");
     touch_use();
     const int pos = (int) seq.size();
     // a verified draft: its logits are already there
@@ -1754,7 +1874,7 @@ void EngineImpl::append(int32_t token) {
         ++statAc[curRow];
         drAcc[curRow] += 1.0;
         if (statOn) fprintf(stderr, "[draft] row %d p=%.3f accepted\n", curRow, passProb[curRow]);
-        seq.push_back(token);
+        seq_push(&token, 1);
         return;
     }
     @autoreleasepool {
@@ -1816,7 +1936,7 @@ void EngineImpl::append(int32_t token) {
         statDrafted += n - 1;
         prof_report("pass", n);
     }
-    seq.push_back(token);
+    seq_push(&token, 1);
 }
 
 // ----------------------------------------------------------------------------------------------------
@@ -1908,9 +2028,11 @@ EngineImpl::EngineImpl(const GGUF & gguf, const EngineOptions & o) : opt(o) {
             if (fread(&nm[0], 1, nl, f) != (size_t) nl || fread(&nd, 4, 1, f) != 1 || fread(d, 8, 4, f) != 4) break;
             const size_t n = (size_t) (d[0] * d[1] * d[2] * d[3]);
             if (nm.rfind("ffn_moe_logits-", 0) == 0) {
+                // a prompt evaluated in several parts has one record per part
                 std::vector<float> & v = routeRef[atoi(nm.c_str() + 15)];
-                v.resize(n);
-                if (fread(v.data(), 4, n, f) != n) break;
+                const size_t had = v.size();
+                v.resize(had + n);
+                if (fread(v.data() + had, 4, n, f) != n) break;
             } else {
                 fseek(f, (long) n * 4, SEEK_CUR);
             }

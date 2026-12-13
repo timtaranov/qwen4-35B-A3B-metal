@@ -227,4 +227,11 @@ const GGTensor & GGUF::get(const std::string & name) const {
     return *t;
 }
 
+std::vector<double> GGUF::f64_array(const std::string & key) const {
+    auto it = kv_.find(key);
+    if (it == kv_.end()) throw std::runtime_error("gguf: missing key " + key);
+    if (auto p = std::get_if<std::vector<double>>(&it->second.v)) return *p;
+    throw std::runtime_error("gguf: key " + key + " is not a float array");
+}
+
 }  // namespace qw

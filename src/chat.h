@@ -32,11 +32,16 @@ struct ChatError : std::runtime_error {
 struct PromptPart {
     std::string text;
     bool is_input = false;
+    // an image placeholder: `text` is the template's "<|image_pad|>" and `image` the content part of the request
+    // it stands for (valid while the request is)
+    const ojson * image = nullptr;
 };
 
 struct RenderInfo {
     bool thinking_open = false;   // the prompt ends with an open "<think>": generation starts inside reasoning
-    bool has_media = false;       // an image/video/audio placeholder was rendered (the server is text only)
+    bool has_av = false;          // a video or audio placeholder was rendered (only images are supported)
+    bool stray_image = false;     // an image placeholder was rendered where images are not supported (system or
+                                  // assistant message)
 };
 
 // Renders the request exactly like the GGUF's tokenizer.chat_template ("Qwen4 Jinja chat template",
