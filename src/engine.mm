@@ -252,6 +252,7 @@ private:
     // sequence state of the last pass: rows passPos .. passPos + passN - 1 were evaluated, row curRow is the
     // last one that is part of the sequence; the rows after it are unverified drafts
     int passPos = 0, passN = 0, curRow = 0;
+    bool passLookup = false;         // the rows of the last pass came from the context lookup, not the draft block
     int32_t passTok[BMAX] = {};
     float passProb[BMAX] = {};
     std::vector<float> hTail;           // residual streams after the rows of the last pass [BMAX][W]
@@ -274,7 +275,6 @@ private:
     int ngIndexed = 0;
     void ng_sync();
     int ng_draft(int32_t token, int32_t * out, int maxn, int minLen);
-    std::thread plePrefetch;
     float draft_odds(int k) const { return (float) ((drAcc[k] + 4.0) / (drPred[k] + 4.0)); }
     bool statOn = false;
     std::vector<float> draftTmp;
@@ -406,7 +406,6 @@ void EngineImpl::drop_buf(id<MTLBuffer> b) {
 
 EngineImpl::~EngineImpl() {
     hbStop.store(true);
-    if (plePrefetch.joinable()) plePrefetch.join();
     if (heartbeat.joinable()) heartbeat.join();
     if (rset) [rset endResidency];
 }
@@ -587,6 +586,10 @@ void EngineImpl::load_hparams(const GGUF & g) {
 void EngineImpl::build_library() {
     NSString * src = [[NSString alloc] initWithBytes:kernels_metal_src length:kernels_metal_src_len encoding:NSUTF8StringEncoding];
     MTLCompileOptions * o = [MTLCompileOptions new];
+    if (@available(macOS 27.0, *)) {
+    } else {
+        throw std::runtime_error("engine: this build needs macOS 27 or later (its kernels use Metal 4.1)");
+    }
     o.languageVersion = MTLLanguageVersion4_1;
     // Strict math: every specialisation of a kernel then computes a row with the same operations, so a pass
     // with drafted rows gives bit-identical results to passes without, and the output does not depend on
@@ -752,7 +755,22 @@ void EngineImpl::load_weights(const GGUF & g) {
         });
     }
     const uint64_t physMem = [NSProcessInfo processInfo].physicalMemory;
-    persistExpI8 = fastExpI8 && !opt.low_mem && !getenv("QW_LOW_MEM") && physMem >= (96ull << 30);
+    // Persistent 8-bit copies of the experts take 30 GiB on top of the weights: keep them when that still leaves
+    // 30 GiB of this Mac's memory for the attention cache, snapshots and everything else, and never below 96 GB.
+    // With 96 GB that means the Q4_K_M (22 + 30 + 30 = 82 GiB) and IQ2_M files but not Q8_K_XL (38 + 30 + 30 = 98).
+    uint64_t weightBytes = 0;
+    for (const GGTensor & t : g.tensors())
+        if (&t != pleEmbd) weightBytes += t.nbytes;      // the n-gram table stays memory-mapped
+    const uint64_t persistBytes = (uint64_t) hp.nLayers * hp.NE * hp.FE * hp.D * 3 + (uint64_t) hp.nLayers * hp.NE * (2 * hp.FE + hp.D) * 4;
+    persistExpI8 = fastExpI8 && !opt.low_mem && !getenv("QW_LOW_MEM") && physMem >= (96ull << 30)
+                   && physMem >= weightBytes + persistBytes + (30ull << 30);
+    if (opt.verbose) {
+        if (!fastExpI8) fprintf(stderr, "engine: prompts with 16-bit experts (--precise)\n");
+        else if (persistExpI8) fprintf(stderr, "engine: prompts with 8-bit experts, copies kept in memory (weights %.1f GiB + copies %.1f GiB)\n",
+                                       (double) weightBytes / (1ull << 30), (double) persistBytes / (1ull << 30));
+        else fprintf(stderr, "engine: prompts with 8-bit experts, made per layer for prompts of %d tokens and more (weights %.1f GiB, copies would take %.1f GiB)\n",
+                     directMax + 1, (double) weightBytes / (1ull << 30), (double) persistBytes / (1ull << 30));
+    }
     const uint32_t FE = hp.FE, FS = hp.FS, NE = hp.NE;
     for (int il = 0; il < (int) layers.size(); ++il) {
         LayerW & L = layers[il];
@@ -873,12 +891,16 @@ void EngineImpl::load_weights(const GGUF & g) {
             bWeDN = new_buf((size_t) NE * D * FE * 2 + 65536, true);
         }
     }
-    if (pleEmbd && !getenv("QW_NO_PREFETCH")) {
-        // Asynchronously warm the mmap'ed n-gram table into the OS page cache so generation avoids SSD page faults
+    const uint64_t inUse = weightBytes + (persistExpI8 ? persistBytes : 0);
+    if (pleEmbd && !opt.low_mem && !getenv("QW_NO_PREFETCH") && physMem >= inUse + pleEmbd->nbytes + (16ull << 30)) {
+        // Ask the OS to read the mmap'ed n-gram table into its page cache, so that generation does not wait for
+        // the disk on a row it has not seen.  The call returns at once and the pages stay reclaimable.  With
+        // --low-mem, or when the table does not fit next to the weights with 16 GB to spare, it is left to be
+        // read on demand.
         const uintptr_t ps = (uintptr_t) getpagesize();
         const uintptr_t p0 = (uintptr_t) pleEmbd->data & ~(ps - 1);
         const size_t len = (size_t) (((uintptr_t) pleEmbd->data + pleEmbd->nbytes - p0 + ps - 1) & ~(ps - 1));
-        plePrefetch = std::thread([p0, len]() { madvise((void *) p0, len, MADV_WILLNEED); });
+        madvise((void *) p0, len, MADV_WILLNEED);
     }
     if (opt.verbose) {
         fprintf(stderr, "engine: weights loaded in %.2fs:", now_s() - t0);
@@ -1984,6 +2006,7 @@ bool EngineImpl::set_prompt(const std::vector<int32_t> & tokens, const std::func
     tm.prompt_cached = (int) start;
     const bool allDecode = getenv("QW_DECALL") != nullptr;      // debugging: the prompt through generation passes
     int done = 0;
+    bool afterBatch = false;
     while (done < total) {
         const int left = total - done;
         const bool viaDecode = allDecode || left <= 3 * 4;
@@ -1995,8 +2018,9 @@ bool EngineImpl::set_prompt(const std::vector<int32_t> & tokens, const std::func
         FILE * const df = dumpF;
         if (allDecode && !last) dumpF = nullptr;
         if (viaDecode) {
-            // a short tail: remember the state before it (see TAIL below)
-            if (done == 0 && pos > 0 && (ckpts.empty() || ckpts.back().pos != pos)) save_checkpoint(false);
+            // a short tail: remember the state before it (see TAIL below), also when a batch came first, which
+            // then was not the last one and took no snapshot of its own
+            if ((done == 0 || afterBatch) && pos > 0 && (ckpts.empty() || ckpts.back().pos != pos)) save_checkpoint(false);
             // the draft block's cache is kept in step by the catch-up before and after
             mtp_catch_up(tk, false);
             forward(tk, n, pos, true, true, n);
@@ -2009,6 +2033,7 @@ bool EngineImpl::set_prompt(const std::vector<int32_t> & tokens, const std::func
         }
         dumpF = df;
         seq_push(tk, n);
+        afterBatch = !viaDecode;
         if (viaDecode) mtp_catch_up(nullptr, false);
         done += n;
         prof_report(viaDecode ? "decode (prompt tail)" : "prefill batch", n);
@@ -2077,7 +2102,7 @@ void EngineImpl::append(int32_t token) {
         ++curRow;
         ++statAccepted;
         ++statAc[curRow];
-        drAcc[curRow] += 1.0;
+        if (!passLookup) drAcc[curRow] += 1.0;      // the odds are those of the draft block's own drafts
         if (statOn) fprintf(stderr, "[draft] row %d p=%.3f accepted\n", curRow, passProb[curRow]);
         seq_push(&token, 1);
         return;
@@ -2099,6 +2124,8 @@ void EngineImpl::append(int32_t token) {
             const double tDraft = now_s() - profT;
             const double tp = now_s();
             forward(toks, n, pos, true, true, 1);
+            passLookup = true;
+            lastPassMs = 0;                 // not a pass of the draft block: keep it out of its yield and cost averages
             if (getenv("QW_TIME")) fprintf(stderr, "[time] append (ngram): %d rows, catchup %.2f ms, pass %.2f ms\n", n, tDraft * 1e3, (now_s() - tp) * 1e3);
             if (profOn) profAcc["draft"] += tDraft;
             ++statPasses;
@@ -2142,6 +2169,7 @@ void EngineImpl::append(int32_t token) {
             const double tDraft = now_s() - profT;
             const double tp = now_s();
             forward(toks, n, pos, true, true, 1);
+            passLookup = false;
             if (getenv("QW_TIME")) fprintf(stderr, "[time] append: %d rows, drafting %.2f ms, pass %.2f ms\n", n, tDraft * 1e3, (now_s() - tp) * 1e3);
             if (profOn) profAcc["draft"] += tDraft;
             lastPassMs = (now_s() - tAppend) * 1e3;
@@ -2172,7 +2200,7 @@ EngineImpl::EngineImpl(const GGUF & gguf, const EngineOptions & o) : opt(o) {
     if (getenv("QW_WIDEK")) wideK = atoi(getenv("QW_WIDEK"));
     if (getenv("QW_DIRECTMAX")) directMax = atoi(getenv("QW_DIRECTMAX"));
     mixF32 = getenv("QW_MIX32") != nullptr;
-    fastExpI8 = getenv("QW_FP16_EXP") == nullptr;
+    fastExpI8 = !opt.precise && getenv("QW_FP16_EXP") == nullptr;
     if (getenv("QW_GCOL")) gcol = atoi(getenv("QW_GCOL"));
     if (getenv("QW_MVR")) mvr = atoi(getenv("QW_MVR"));
     dev = MTLCreateSystemDefaultDevice();

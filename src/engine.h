@@ -21,6 +21,7 @@ struct EngineOptions {
     int keep_warm_s = 600;     // keep the GPU out of its idle power state this long after the last request
                                // (a ~20 us workload every 100 ms; 0 = off)
     bool low_mem = false;      // skip persistent INT8 expert prefill copies (~32 GB); expand on the fly instead
+    bool precise = false;      // process prompts with the experts' 16-bit weights, as v0.3.0 did, instead of 8-bit copies
     bool verbose = false;
 };
 

@@ -36,7 +36,7 @@ static void compare(const float * a, const float * b, int n, const char * what) 
 
 int main(int argc, char ** argv) {
     if (argc < 3) { fprintf(stderr, "usage: %s model.gguf tokens.txt [--ref f] [--greedy n] [--batch n] [--repeat n] [--split k]\n", argv[0]); return 1; }
-    std::string ref; int greedy = 0, batch = 4096, repeat = 1, split = 0; bool verbose = false, cachetest = false, lowmem = false; std::string tfdump, tfref; int tfn = 64; int aftergen = -1, sleepms = 0, draft = 3, nsample = 0; unsigned seed = 1; std::string mtpPath, engram, mtmdRef, mmproj; int upto = 0; std::vector<std::string> images; std::vector<int> imgNx;
+    std::string ref; int greedy = 0, batch = 4096, repeat = 1, split = 0; bool verbose = false, cachetest = false, lowmem = false, precise = false; std::string tfdump, tfref; int tfn = 64; int aftergen = -1, sleepms = 0, draft = 3, nsample = 0; unsigned seed = 1; std::string mtpPath, engram, mtmdRef, mmproj; int upto = 0; std::vector<std::string> images; std::vector<int> imgNx;
     for (int i = 3; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--ref") ref = argv[++i];
@@ -47,6 +47,7 @@ int main(int argc, char ** argv) {
         else if (a == "-v") verbose = true;
         else if (a == "--cachetest") cachetest = true;
         else if (a == "--low-mem") lowmem = true;
+        else if (a == "--precise") precise = true;
         else if (a == "--after-gen") aftergen = atoi(argv[++i]);
         else if (a == "--sleep-ms") sleepms = atoi(argv[++i]);
         else if (a == "--draft") draft = atoi(argv[++i]);
@@ -66,7 +67,7 @@ int main(int argc, char ** argv) {
     std::vector<int32_t> toks; { std::ifstream f(argv[2]); long long t; while (f >> t) toks.push_back((int32_t) t); }
     try {
         qw::GGUF gguf(argv[1]);
-        qw::EngineOptions opt; opt.batch = batch; opt.verbose = verbose; opt.draft = draft; opt.mtp_model = mtpPath; opt.engram = engram; opt.low_mem = lowmem;
+        qw::EngineOptions opt; opt.batch = batch; opt.verbose = verbose; opt.draft = draft; opt.mtp_model = mtpPath; opt.engram = engram; opt.low_mem = lowmem; opt.precise = precise;
         double t0 = now_s();
         auto eng = qw::Engine::create(gguf, opt);
         printf("load: %.2fs, %zu prompt tokens\n", now_s() - t0, toks.size());

@@ -919,10 +919,9 @@ kernel void k_gemm_moe_i8(constant GemmEArgs & a, device int8_t * Bp, device con
     auto cF = mm.get_destination_cooperative_tensor<decltype(tB), decltype(tA), float>();
     #pragma unroll
     for (ushort i = 0; i < cT.get_capacity(); ++i) {
-        if (cT.is_valid_element(i)) {
-            auto idx = cT.get_multidimensional_index(i);
-            cF[i] = float(cT[i]) * (tsw[min((ushort) idx[0], (ushort) 127)] * tsx[min((ushort) idx[1], (ushort) 63)]);
-        }
+        // clamped indices instead of a validity test per element, which is slower; elements outside the tile are not stored
+        auto idx = cT.get_multidimensional_index(i);
+        cF[i] = float(cT[i]) * (tsw[min((ushort) idx[0], (ushort) 127)] * tsx[min((ushort) idx[1], (ushort) 63)]);
     }
     auto tD = tensor(Cp + (ulong) n0 * a.ldc + m0, dextents<int32_t, 2>(tm, tn), array<int, 2>({1, (int) a.ldc}));
     cF.store(tD);
@@ -985,7 +984,7 @@ kernel void k_act_i8(constant ActArgs & a, device const float * H, device int8_t
     device const float4 * hg = (device const float4 *) (H + (ulong) r * 2 * FE);
     device const float4 * hu = (device const float4 *) (H + (ulong) r * 2 * FE + FE);
     float4 vals[1];
-    vals[0] = silu4(hg[idx]) * hu[idx];
+    vals[0] = clamp(silu4(hg[idx]) * hu[idx], -65000.0f, 65000.0f);      // as k_act: the rotation passes through halves
     had2_quant<4, 4>(vals, sg, lane, smem, smx, dstQ + (ulong) r * FE, dstS + r);
 }
 
