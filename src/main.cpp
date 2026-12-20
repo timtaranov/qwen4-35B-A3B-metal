@@ -51,6 +51,7 @@ void usage(const char * prog, const std::string & default_model) {
            "  --port N         port to listen on, 0 = any free port (default: 8080)\n"
            "  --ctx N          maximum context length in tokens (default: engine default)\n"
            "  --batch N        prompt-processing batch size (default: engine default)\n"
+           "  --low-mem        skip persistent INT8 expert prefill copies (~32 GB); expand experts per layer\n"
            "  --draft N        tokens drafted per generation pass by the draft (MTP) block, 0-3\n"
            "                   (default 3; drafts are verified, so the output is the same for any N)\n"
            "  --mtp-model FILE take the draft (MTP) block from this GGUF instead of the model file\n"
@@ -128,6 +129,8 @@ int main(int argc, char ** argv) {
             int_value(eopt.max_ctx, 1);
         } else if (arg == "--batch" || arg == "-b") {
             int_value(eopt.batch, 1);
+        } else if (arg == "--low-mem") {
+            eopt.low_mem = true;
         } else if (arg == "--keep-wired") {
             int_value(eopt.keep_wired_s, 0);
         } else if (arg == "--keep-warm") {

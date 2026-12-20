@@ -20,6 +20,7 @@ struct EngineOptions {
     int keep_wired_s = 1800;   // keep GPU memory wired this long after the last request (0 = never unwire)
     int keep_warm_s = 600;     // keep the GPU out of its idle power state this long after the last request
                                // (a ~20 us workload every 100 ms; 0 = off)
+    bool low_mem = false;      // skip persistent INT8 expert prefill copies (~32 GB); expand on the fly instead
     bool verbose = false;
 };
 

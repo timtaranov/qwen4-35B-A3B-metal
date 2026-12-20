@@ -14,9 +14,9 @@ On the same files llama.cpp does 1,500–2,050 and 68–115 with its own draftin
 
 ## Requirements
 
-- An Apple silicon Mac with macOS 26 or later; the kernels need Metal 4.
+- An Apple silicon Mac with macOS 26 / Metal 4.1 or later (built and tuned on M5 Max).
 - Xcode command-line tools (`clang++`, `make`) and `python3`.
-- Memory: roughly the size of the first model shard plus a few GB, plus the context cache.
+- Memory: roughly the size of the first model shard plus ~32 GB for precomputed Hadamard-INT8 expert prefill buffers on Macs with ≥96 GB RAM (`--low-mem` disables them to run in the first shard's footprint plus a few GB), plus the context cache.
 - A GGUF of Qwen4-35B-A3B (GGUF architecture `qwen4exp`), both shards in the same folder.
 
 ## Quick start
@@ -121,6 +121,7 @@ a token reads a few rows of it.
 | `--draft N` | 3 | Max tokens drafted per generation pass (0–3). Drafts are verified, so the output is the same for any N; 0 turns drafting off |
 | `--ctx N` | 262144 | Context limit in tokens |
 | `--batch N` | 4096 | Prompt-processing batch size |
+| `--low-mem` | off | Skip persistent Hadamard-INT8 expert prefill buffers (~32 GB); expand experts on the fly during prefill |
 | `--host`, `--port` | 127.0.0.1, 8080 | Listen address |
 | `--alias`, `--api-key`, `--verbose` | `qwen4-35b-a3b` | Model id in the API, required bearer token, engine logging |
 | `--keep-warm S`, `--keep-wired S` | 600, 1800 | Keep the GPU awake / its memory wired after a request |

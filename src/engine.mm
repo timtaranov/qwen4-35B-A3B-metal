@@ -25,6 +25,7 @@
 #include <cstring>
 #include <map>
 #include <set>
+#include <unordered_map>
 #include <stdexcept>
 #include <string>
 #include <sys/mman.h>
@@ -74,6 +75,7 @@ struct MvXArgs { uint32_t K, ldx, ldy, rowsPer; };
 struct RankFArgs { uint32_t pos0, n0, ldS, c, ldC, pad0, pad1, pad2; };
 struct MvCArgs { uint32_t K, ldx, ldy, rowsPer; };
 struct ExpDnArgs { uint32_t ldo, pad0, pad1, pad2; };
+struct ArgProbArgs { uint32_t vocab, nch, pad0, pad1; };
 
 struct B {
     id<MTLBuffer> buf;
@@ -81,9 +83,9 @@ struct B {
     B(id<MTLBuffer> b, size_t o = 0) : buf(b), off(o) {}
 };
 
-const int HSLOTS = 16;     // position ring slots (kernels.metal)
+const int HSLOTS = 32;     // position ring slots (kernels.metal)
 const int PSLOTS = 32;     // slots of the n-gram embedding ring (kernels.metal)
-const int BMAX = 4;        // max tokens per generation pass (kernels.metal)
+const int BMAX = 8;        // max tokens per generation pass (kernels.metal)
 const int TILE = 64;       // GEMM tile (kernels.metal)
 
 // ---- model description -----------------------------------------------------------------------------
@@ -121,6 +123,7 @@ struct LayerW {
     Mat OUT;                         // output projection
     Mat IQK;                         // attention: indexer [q (IH x ID) | k (ID)] x D
     Mat EG, EU, EDN;                 // experts: gate / up [NE x FE] x D, down [NE x D] x FE
+    id<MTLBuffer> guI8, guSc, dnI8, dnSc;   // persistent Hadamard-INT8 experts for fast prefill (when >= 96 GB & !low_mem)
     Mat SGU, SDN;                    // shared expert: [gate | up] x D, down x FS
     Mat PK, PV;                      // PLE layer: key [W] x D, value [D] x D
     id<MTLBuffer> router;            // f32 [NE + 1][D]: expert router rows, then the shared expert's gate row
@@ -162,8 +165,12 @@ private:
     id<MTLBuffer> new_buf(size_t bytes, bool touch = false);
     id<MTLComputePipelineState> pipe(const char * name, int fcB = -1, int fcMode = 0, int fcFmt = 0);
     Mat load_mat(const std::vector<const GGTensor *> & ts, uint32_t K);
+    Mat load_up_interleaved(const GGTensor * t, uint32_t K);
     std::vector<bool> recurrent;
     bool hasMtp = false;
+    bool fastExpI8 = true;
+    bool persistExpI8 = false;
+    bool ngOn = true;
     std::vector<int32_t> routeEx;
     std::map<int, std::vector<float>> routeRef;   // QW_ROUTE: expert choices of a reference dump, per layer
     int fwdPos0 = 0;                              // sequence index of the first token of the pass in progress
@@ -210,6 +217,8 @@ private:
     void seq_push(const int32_t * toks, int n);
     void expand(const Mat & M, id<MTLBuffer> dst, size_t dstOff, uint32_t rFrom = 0, uint32_t rCount = 0, uint32_t dstRow0 = 0,
                 uint32_t blk = 0, uint32_t blkStride = 0);
+    void expand_had_i8(const Mat & M, id<MTLBuffer> dstQ, id<MTLBuffer> dstS, uint32_t rFrom = 0, uint32_t rCount = 0, uint32_t dstRow0 = 0,
+                       uint32_t blk = 0, uint32_t blkStride = 0);
     B fp32(const Mat & M);
     bool mixF32 = false;                // QW_MIX32=1: stream mixers in f32 (made no measurable difference)
     B fp16(const Mat & M);              // the matrix as FP16 rows: itself, or expanded into the layer scratch
@@ -243,24 +252,29 @@ private:
     // sequence state of the last pass: rows passPos .. passPos + passN - 1 were evaluated, row curRow is the
     // last one that is part of the sequence; the rows after it are unverified drafts
     int passPos = 0, passN = 0, curRow = 0;
-    int32_t passTok[BMAX] = {0, 0, 0, 0};
-    float passProb[BMAX] = {0, 0, 0, 0};
+    int32_t passTok[BMAX] = {};
+    float passProb[BMAX] = {};
     std::vector<float> hTail;           // residual streams after the rows of the last pass [BMAX][W]
     int mtpPos = 0;                     // the draft block's cache holds the true inputs of positions < mtpPos
     float draftMin = 0.5f, draftProb = 0;
     // How often the k-th draft of a pass is accepted, relative to what the draft head's probabilities
     // promised (the product of the probabilities of the drafts before it); learned while generating.
-    double drPred[BMAX] = {0, 0, 0, 0}, drAcc[BMAX] = {0, 0, 0, 0};
-    double drPredIn[BMAX] = {0, 0, 0, 0};          // same, for the drafts that went into a pass (their own probability included)
+    double drPred[BMAX] = {}, drAcc[BMAX] = {};
+    double drPredIn[BMAX] = {};                    // same, for the drafts that went into a pass (their own probability included)
     double emaMtpMs = 1.2;                         // time to compute one further draft
     float draft_odds_in(int k) const { return (float) ((drAcc[k] + 4.0) / (drPredIn[k] + 4.0)); }
-    float passJoint[BMAX] = {0, 0, 0, 0};
     // Cost model for drafting: a further draft costs draftCostMs (its own evaluation plus a row in the pass)
     // and is worth it when its chance of being accepted exceeds that cost times the current rate of tokens
     // per millisecond.
     double draftCostMs = 2.5, emaPassMs = 12.0, emaYield = 1.5, lastPassMs = 0;
-    double emaRows[BMAX + 1] = {0, 0, 0, 0, 0};   // time of a pass with this many rows, drafting included
-    int nRows[BMAX + 1] = {0, 0, 0, 0, 0};
+    double emaRows[BMAX + 1] = {};                 // time of a pass with this many rows, drafting included
+    int nRows[BMAX + 1] = {};
+    // Context 4-gram index for zero-draft-cost verbatim bursts (e.g., code editing)
+    std::unordered_map<uint64_t, int> ngLast;
+    int ngIndexed = 0;
+    void ng_sync();
+    int ng_draft(int32_t token, int32_t * out, int maxn, int minLen);
+    std::thread plePrefetch;
     float draft_odds(int k) const { return (float) ((drAcc[k] + 4.0) / (drPred[k] + 4.0)); }
     bool statOn = false;
     std::vector<float> draftTmp;
@@ -306,7 +320,7 @@ private:
     std::unique_ptr<GGUF> shard2;         // second file of a split model
     size_t fmtBytes[F_COUNT] = {};
     long statPasses = 0, statDrafted = 0, statAccepted = 0;
-    long statDr[BMAX] = {0, 0, 0, 0}, statAc[BMAX] = {0, 0, 0, 0};
+    long statDr[BMAX] = {}, statAc[BMAX] = {};
 
     id<MTLDevice> dev;
     id<MTLCommandQueue> queue;
@@ -325,7 +339,10 @@ private:
     id<MTLBuffer> bHeadNorm;
     id<MTLBuffer> bWf;               // FP16 scratch for the matrices of the layer being processed
     size_t wfCur = 0, wfCap = 0;
-    id<MTLBuffer> bWeGU, bWeDN;      // FP16 scratch: experts [NE][gate FE | up FE][D] and [NE][D][FE]
+    id<MTLBuffer> bWeGU, bWeDN;      // expert scratch: Hadamard-INT8 (or FP16) [NE][gate FE | up FE][D] and [NE][D][FE]
+    id<MTLBuffer> bWeGUSc, bWeDNSc;  // per-row scales for bWeGU / bWeDN when fastExpI8
+    id<MTLBuffer> bXhI8, bXhSc, bXsI8, bXsSc, bAeI8, bAeSc;
+    id<MTLBuffer> bArgPart, bArgTok, bArgProb;
 
     // recurrent state
     id<MTLBuffer> bS;                // delta-net states [nGdn][GVH][DS][DS] f32
@@ -389,6 +406,7 @@ void EngineImpl::drop_buf(id<MTLBuffer> b) {
 
 EngineImpl::~EngineImpl() {
     hbStop.store(true);
+    if (plePrefetch.joinable()) plePrefetch.join();
     if (heartbeat.joinable()) heartbeat.join();
     if (rset) [rset endResidency];
 }
@@ -471,7 +489,11 @@ void EngineImpl::threads(const char * name, const T & args, std::initializer_lis
 
 void EngineImpl::gemm(const char * name, B bB, B bA, B bC, uint32_t N, uint32_t M, uint32_t K, uint32_t ldb, uint32_t ldc) {
     GemmArgs a{N, M, K, ldb, ldc, 0, 0, 0};
-    groups(name, a, {bB, bA, bC}, (M + 63) / 64, (N + 63) / 64, 128);
+    if (strcmp(name, "k_gemm_hh_f") == 0 && N > 64 && M >= 128) {
+        groups("k_gemm_hh_128", a, {bB, bA, bC}, (M + 127) / 128, (N + 127) / 128, 256);
+    } else {
+        groups(name, a, {bB, bA, bC}, (M + 63) / 64, (N + 63) / 64, 128);
+    }
 }
 
 
@@ -565,7 +587,7 @@ void EngineImpl::load_hparams(const GGUF & g) {
 void EngineImpl::build_library() {
     NSString * src = [[NSString alloc] initWithBytes:kernels_metal_src length:kernels_metal_src_len encoding:NSUTF8StringEncoding];
     MTLCompileOptions * o = [MTLCompileOptions new];
-    o.languageVersion = MTLLanguageVersion4_0;
+    o.languageVersion = MTLLanguageVersion4_1;
     // Strict math: every specialisation of a kernel then computes a row with the same operations, so a pass
     // with drafted rows gives bit-identical results to passes without, and the output does not depend on
     // the draft setting.  It costs nothing measurable.
@@ -623,6 +645,38 @@ Mat EngineImpl::load_mat(const std::vector<const GGTensor *> & ts, uint32_t K) {
     return M;
 }
 
+// Load a mixer UP matrix [W=HC*D x LR] with streams interleaved per element ([D][HC] x LR) so d_hc_mix reads all 4 streams contiguously.
+Mat EngineImpl::load_up_interleaved(const GGTensor * t, uint32_t K) {
+    if (t->dims.size() != 2 || t->dims[0] != K || t->dims[1] != W || K % 256)
+        throw std::runtime_error("engine: unexpected shape for tensor " + t->name);
+    Mat M;
+    M.K = K;
+    M.rows = W;
+    const int fmt = native_fmt(t->type, K, false);
+    Seg sg;
+    sg.fmt = fmt; sg.row0 = 0; sg.rows = W; sg.off = 0;
+    M.segs.push_back(sg);
+    const size_t rowB = fmt_row_bytes(fmt, K);
+    const size_t bytes = (size_t) W * rowB;
+    fmtBytes[fmt] += bytes;
+    M.buf = new_buf(bytes + 65536);
+    uint8_t * dst = (uint8_t *) M.buf.contents;
+    const uint8_t * src = t->data;
+    const uint32_t type = t->type, hc = hp.HC, d = D;
+    const size_t per = 64;
+    dispatch_apply((d + per - 1) / per, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t ci) {
+        std::vector<float> tmp(K);
+        for (size_t i = ci * per; i < std::min<size_t>(d, (ci + 1) * per); ++i) {
+            for (uint32_t s = 0; s < hc; ++s) {
+                const size_t sr = (size_t) s * d + i;
+                const size_t dr = i * hc + s;
+                encode_row(type, src, sr, K, fmt, dst + dr * rowB, tmp.data());
+            }
+        }
+    });
+    return M;
+}
+
 void EngineImpl::load_weights(const GGUF & g) {
     const double t0 = now_s();
     // f32 parameters of any float type
@@ -666,7 +720,7 @@ void EngineImpl::load_weights(const GGUF & g) {
     head = load_mat({&g.get("output.weight")}, D);
     check(head, hp.vocab, "output.weight");
     hDI = load_mat({&g.get("output_hc_down.weight")}, W);
-    hUP = load_mat({&g.get("output_hc_up.weight")}, LR);
+    hUP = load_up_interleaved(&g.get("output_hc_up.weight"), LR);
     check(hDI, LR, "output_hc_down.weight");
     check(hUP, W, "output_hc_up.weight");
     bHeadNorm = new_buf(W * 4);
@@ -697,6 +751,8 @@ void EngineImpl::load_weights(const GGUF & g) {
             }
         });
     }
+    const uint64_t physMem = [NSProcessInfo processInfo].physicalMemory;
+    persistExpI8 = fastExpI8 && !opt.low_mem && !getenv("QW_LOW_MEM") && physMem >= (96ull << 30);
     const uint32_t FE = hp.FE, FS = hp.FS, NE = hp.NE;
     for (int il = 0; il < (int) layers.size(); ++il) {
         LayerW & L = layers[il];
@@ -714,9 +770,9 @@ void EngineImpl::load_weights(const GGUF & g) {
         copy_f(p + "hc_attn_norm.weight", sm + L.oNa, W);
         copy_f(p + "hc_ffn_norm.weight", sm + L.oNf, W);
         L.DIa = load_mat({T("hc_attn_down_inject.weight")}, W);
-        L.UPa = load_mat({T("hc_attn_up.weight")}, LR);
+        L.UPa = load_up_interleaved(T("hc_attn_up.weight"), LR);
         L.DIf = load_mat({T("hc_ffn_down_inject.weight")}, W);
-        L.UPf = load_mat({T("hc_ffn_up.weight")}, LR);
+        L.UPf = load_up_interleaved(T("hc_ffn_up.weight"), LR);
         check(L.DIa, LIW, p + "hc_attn_down_inject.weight");
         check(L.DIf, LIW, p + "hc_ffn_down_inject.weight");
         check(L.UPa, W, p + "hc_attn_up.weight");
@@ -753,7 +809,7 @@ void EngineImpl::load_weights(const GGUF & g) {
         if (mtp) {
             L.EH = load_mat({T("nextn.eh_proj.weight")}, 2 * D);
             L.hDI = load_mat({T("nextn.hc_head_down.weight")}, W);
-            L.hUP = load_mat({T("nextn.hc_head_up.weight")}, LR);
+            L.hUP = load_up_interleaved(T("nextn.hc_head_up.weight"), LR);
             check(L.EH, D, p + "nextn.eh_proj.weight");
             check(L.hDI, LR, p + "nextn.hc_head_down.weight");
             check(L.hUP, W, p + "nextn.hc_head_up.weight");
@@ -792,12 +848,38 @@ void EngineImpl::load_weights(const GGUF & g) {
         if (tr.dims.size() != 2 || tr.dims[0] != D || tr.dims[1] != NE) throw std::runtime_error("engine: unexpected shape for " + tr.name);
         copy_f(p + "ffn_gate_inp.weight", (float *) L.router.contents, (size_t) NE * D);
         copy_f(p + "ffn_gate_inp_shexp.weight", (float *) L.router.contents + (size_t) NE * D, D);
+        if (persistExpI8 && !mtp) {
+            L.guI8 = new_buf((size_t) NE * 2 * FE * D + 65536);
+            L.guSc = new_buf((size_t) NE * 2 * FE * 4 + 4096);
+            L.dnI8 = new_buf((size_t) NE * D * FE + 65536);
+            L.dnSc = new_buf((size_t) NE * D * 4 + 4096);
+            expand_had_i8(L.EG, L.guI8, L.guSc, 0, 0, 0, FE, 2 * FE);
+            expand_had_i8(L.EU, L.guI8, L.guSc, 0, 0, FE, FE, 2 * FE);
+            expand_had_i8(L.EDN, L.dnI8, L.dnSc, 0);
+            flush(true);
+        }
     }
 
     wfCap = (size_t) 160 << 20;
     bWf = new_buf(wfCap, true);
-    bWeGU = new_buf((size_t) NE * 2 * FE * D * 2 + 65536, true);
-    bWeDN = new_buf((size_t) NE * D * FE * 2 + 65536, true);
+    if (!persistExpI8) {
+        if (fastExpI8) {
+            bWeGU = new_buf((size_t) NE * 2 * FE * D + 65536, true);
+            bWeDN = new_buf((size_t) NE * D * FE + 65536, true);
+            bWeGUSc = new_buf((size_t) NE * 2 * FE * 4 + 4096, true);
+            bWeDNSc = new_buf((size_t) NE * D * 4 + 4096, true);
+        } else {
+            bWeGU = new_buf((size_t) NE * 2 * FE * D * 2 + 65536, true);
+            bWeDN = new_buf((size_t) NE * D * FE * 2 + 65536, true);
+        }
+    }
+    if (pleEmbd && !getenv("QW_NO_PREFETCH")) {
+        // Asynchronously warm the mmap'ed n-gram table into the OS page cache so generation avoids SSD page faults
+        const uintptr_t ps = (uintptr_t) getpagesize();
+        const uintptr_t p0 = (uintptr_t) pleEmbd->data & ~(ps - 1);
+        const size_t len = (size_t) (((uintptr_t) pleEmbd->data + pleEmbd->nbytes - p0 + ps - 1) & ~(ps - 1));
+        plePrefetch = std::thread([p0, len]() { madvise((void *) p0, len, MADV_WILLNEED); });
+    }
     if (opt.verbose) {
         fprintf(stderr, "engine: weights loaded in %.2fs:", now_s() - t0);
         for (int f = 0; f < F_COUNT; ++f)
@@ -875,6 +957,17 @@ void EngineImpl::alloc_state() {
     bPN = new_buf(N * W * 4, true);
     bLogits = new_buf((size_t) BMAX * hp.vocab * 4, true);
     bDummy = new_buf(65536, true);
+    if (fastExpI8) {
+        bXhI8 = new_buf(N * D + 65536, true);
+        bXhSc = new_buf(N * 4 + 4096, true);
+        bXsI8 = new_buf(SL * D + 65536, true);
+        bXsSc = new_buf(SL * 4 + 4096, true);
+        bAeI8 = new_buf(SL * hp.FE + 65536, true);
+        bAeSc = new_buf(SL * 4 + 4096, true);
+    }
+    bArgPart = new_buf(((size_t) hp.vocab / 1024 + 2) * 16, true);
+    bArgTok = new_buf(64, true);
+    bArgProb = new_buf(64, true);
     reset();
 }
 
@@ -883,6 +976,8 @@ void EngineImpl::reset() {
     ckpts.clear();
     seq.clear();
     spos.clear();
+    ngLast.clear();
+    ngIndexed = 0;
     pending = false;
     gdnPos = 0;
     mtpPos = 0;
@@ -1060,8 +1155,10 @@ void EngineImpl::fill_rope(const int32_t * toks, int pos0, int n) {
                 const int ax = i % 3;
                 const int32_t pos = ax == 1 && i < 3 * h->ropeSec[1] ? v[t].h : ax == 2 && i < 3 * h->ropeSec[2] ? v[t].w : v[t].t;
                 const double th = (double) pos * freq[i];
-                r[t * 2 * half + 2 * i] = (float) cos(th);
-                r[t * 2 * half + 2 * i + 1] = (float) sin(th);
+                double sn, cs;
+                __sincos(th, &sn, &cs);
+                r[t * 2 * half + 2 * i] = (float) cs;
+                r[t * 2 * half + 2 * i + 1] = (float) sn;
             }
     };
     table((float *) bRope.contents, rp);
@@ -1084,6 +1181,26 @@ void EngineImpl::expand(const Mat & M, id<MTLBuffer> dst, size_t dstOff, uint32_
         }
         fc(0, 0, sg.fmt);
         threads("k_expand", a, {B(M.buf, sg.off + (size_t) (lo - sg.row0) * fmt_row_bytes(sg.fmt, M.K)), B(dst, dstOff)}, M.K / 32, hi - lo);
+    }
+}
+
+void EngineImpl::expand_had_i8(const Mat & M, id<MTLBuffer> dstQ, id<MTLBuffer> dstS, uint32_t rFrom, uint32_t rCount,
+                               uint32_t dstRow0, uint32_t blk, uint32_t blkStride) {
+    if (rCount == 0) rCount = M.rows - rFrom;
+    const bool isD = M.K == D;
+    const char * kn = isD ? "k_expand_had_i8_d" : "k_expand_had_i8_fe";
+    const size_t nt = isD ? 256 : 128;
+    for (const Seg & sg : M.segs) {
+        const uint32_t lo = std::max(sg.row0, rFrom), hi = std::min(sg.row0 + sg.rows, rFrom + rCount);
+        if (lo >= hi) continue;
+        XArgs a{hi - lo, M.K, dstRow0 + (lo - rFrom), hi - lo, 0, 0, 0, 0};
+        if (blk) {
+            if ((lo - rFrom) % blk) throw std::runtime_error("engine: expand_had_i8: segment is not aligned to blocks");
+            a.dstRow0 = dstRow0 + (lo - rFrom) / blk * blkStride;
+            a.blk = blk; a.blkStride = blkStride;
+        }
+        fc(0, 0, sg.fmt);
+        groups(kn, a, {B(M.buf, sg.off + (size_t) (lo - sg.row0) * fmt_row_bytes(sg.fmt, M.K)), B(dstQ), B(dstS)}, hi - lo, 1, nt);
     }
 }
 
@@ -1150,7 +1267,7 @@ void EngineImpl::dump(const char * name, int il, B b, size_t rowElems, size_t ld
 void EngineImpl::combine(int N) {
     if (!pending) return;
     HcNormArgs na{(uint32_t) N, hp.eps, 1, LIW, LR, 0, 0, 0};
-    groups("k_hc_norm", na, {B(bR), B(bA), B(bLI), B(bDummy), B(bDummy), B(bDummy), B(bDummy)}, hp.HC, N, 32);
+    groups("k_hc_norm", na, {B(bR), B(bA), B(bLI), B(bDummy), B(bDummy), B(bDummy), B(bDummy)}, hp.HC, N, 128);
     pending = false;
 }
 
@@ -1158,8 +1275,8 @@ void EngineImpl::combine(int N) {
 // block's output in columns LR.. (not for the head mixer)
 void EngineImpl::mixer(const Mat & DI, const Mat & UP, B gamma, int N) {
     HcNormArgs na{(uint32_t) N, hp.eps, pending ? 1u : 0u, LIW, LR, mixF32 ? 2u : 1u, 0, 0};
-    if (dec) groups("d_hc_norm", na, {B(bR), B(bA), B(bLI), gamma, B(bXn), B(bInv)}, hp.HC, N, D / 4);
-    else groups("k_hc_norm", na, {B(bR), B(bA), B(bLI), gamma, B(bXn), B(bInv), B(bXnF)}, hp.HC, N, 32);
+    if (dec) groups("d_hc_norm", na, {B(bR), B(bA), B(bLI), gamma, B(bXn), B(bInv)}, hp.HC, N, 128);
+    else groups("k_hc_norm", na, {B(bR), B(bA), B(bLI), gamma, B(bXn), B(bInv), B(bXnF)}, hp.HC, N, 128);
     pending = false;
     HcLoArgs la{(uint32_t) N, LIW, mixF32 ? 1u : 0u, 0};
     if (dec) {
@@ -1284,7 +1401,12 @@ void EngineImpl::attention(const LayerW & L, int N, int pos0, int il, bool kvOnl
         return;
     }
     ASelArgs sa{(uint32_t) N, (uint32_t) pos0, AIN, (uint32_t) nDense, DQ, 0, 0, 0};
-    groups("k_attn_sel", sa, {B(bQG), B(kvK[L.ai]), B(kvV[L.ai]), B(bP), B(bSelP), B(bOh)}, hp.NKV, N, hp.NH / hp.NKV * 32);
+    if (nDense > 0) {
+        groups("k_attn_mpp", sa, {B(bQG), B(kvK[L.ai]), B(kvV[L.ai]), B(bP), B(bOh)}, (nDense + 31) / 32, hp.NH, 256);
+    }
+    if (nDense < N) {
+        groups("k_attn_sel", sa, {B(bQG), B(kvK[L.ai]), B(kvV[L.ai]), B(bP), B(bSelP), B(bOh)}, hp.NKV, N - nDense, hp.NH / hp.NKV * 32);
+    }
 }
 
 // feed-forward: NU of NE experts chosen per token, plus the shared expert.  Input bXh / bXf, output bA.
@@ -1316,14 +1438,25 @@ void EngineImpl::experts(const LayerW & L, int N, int il) {
     threads("k_act", ca, {B(bHs), B(bActS)}, FS / 4, N);
     gemm("k_gemm_hh_f", B(bActS), fp16(L.SDN), B(bYsh), N, D, FS, FS, D);
     prof("shared exp");
-    // Small batches use the experts straight from their quantized rows; larger ones convert them to FP16 for
-    // the matrix primitive (with enough tokens every expert is in use: all are converted while the router runs).
-    const bool direct = N <= directMax;
-    const bool all = !direct && (size_t) N * NU >= (size_t) NE * 4;
+    // Small batches use the experts straight from their quantized rows; larger ones use persistent
+    // Hadamard-INT8 experts (zero expand cost) or on-the-fly Hadamard-INT8 / FP16 expansion (--low-mem).
+    const bool usePersist = persistExpI8 && L.guI8 && L.dnI8;
+    const bool direct = N <= (usePersist ? 64 : directMax);
+    const bool all = !direct && !usePersist && (size_t) N * NU >= (size_t) NE * 4;
+    if (!direct && fastExpI8) {
+        XArgs qa{(uint32_t) N, D, 0, 0, 0, 0, 0, 0};
+        groups("k_had_quant_h_d", qa, {B(bXh), B(bXhI8), B(bXhSc)}, N, 1, 256);
+    }
     if (all) {
-        expand(L.EG, bWeGU, 0, 0, 0, 0, FE, 2 * FE);
-        expand(L.EU, bWeGU, 0, 0, 0, FE, FE, 2 * FE);
-        expand(L.EDN, bWeDN, 0);
+        if (fastExpI8) {
+            expand_had_i8(L.EG, bWeGU, bWeGUSc, 0, 0, 0, FE, 2 * FE);
+            expand_had_i8(L.EU, bWeGU, bWeGUSc, 0, 0, FE, FE, 2 * FE);
+            expand_had_i8(L.EDN, bWeDN, bWeDNSc, 0);
+        } else {
+            expand(L.EG, bWeGU, 0, 0, 0, 0, FE, 2 * FE);
+            expand(L.EU, bWeGU, 0, 0, 0, FE, FE, 2 * FE);
+            expand(L.EDN, bWeDN, 0);
+        }
     }
     flush(true);
     prof("expand exp");
@@ -1392,6 +1525,31 @@ void EngineImpl::experts(const LayerW & L, int N, int il) {
         fc(0, 0, L.EDN.segs[0].fmt);
         groups("k_mv_c", c2, {B(L.EDN.buf, L.EDN.segs[0].off), B(bAe), B(bYe), B(bDummy), B(bTile), B(bSelf)}, D / 2, nTiles, 32);
         prof("exp gemm dn");
+    } else if (fastExpI8) {
+        id<MTLBuffer> guQ = usePersist ? L.guI8 : bWeGU;
+        id<MTLBuffer> guS = usePersist ? L.guSc : bWeGUSc;
+        id<MTLBuffer> dnQ = usePersist ? L.dnI8 : bWeDN;
+        id<MTLBuffer> dnS = usePersist ? L.dnSc : bWeDNSc;
+        if (!usePersist && !all)
+            for (uint32_t e = 0; e < NE; ++e) {
+                if (!cnt[e]) continue;
+                expand_had_i8(L.EG, bWeGU, bWeGUSc, e * FE, FE, e * 2 * FE);
+                expand_had_i8(L.EU, bWeGU, bWeGUSc, e * FE, FE, e * 2 * FE + FE);
+                expand_had_i8(L.EDN, bWeDN, bWeDNSc, e * D, D, e * D);
+            }
+        prof("route cpu");
+        GatherArgs ga{nSlots, D, 0, 0};
+        threads("k_gather_i8", ga, {B(bIdx), B(bXhI8), B(bXhSc), B(bXsI8), B(bXsSc)}, D / 8, nSlots);
+        prof("exp gather");
+        GemmEArgs g1{2 * FE, D, D, 2 * FE};
+        groups("k_gemm_moe_i8", g1, {B(bXsI8), B(bXsSc), B(guQ), B(guS), B(bHe), B(bTile)}, (2 * FE + 127) / 128, nTiles, 128);
+        prof("exp gemm gu");
+        ActArgs ea{nSlots, FE, 0, 0};
+        groups("k_act_i8", ea, {B(bHe), B(bAeI8), B(bAeSc)}, nSlots, 1, 128);
+        prof("exp act");
+        GemmEArgs g2{D, FE, FE, D};
+        groups("k_gemm_moe_i8", g2, {B(bAeI8), B(bAeSc), B(dnQ), B(dnS), B(bYe), B(bTile)}, (D + 127) / 128, nTiles, 128);
+        prof("exp gemm dn");
     } else {
         if (!all)
             for (uint32_t e = 0; e < NE; ++e) {
@@ -1405,13 +1563,13 @@ void EngineImpl::experts(const LayerW & L, int N, int il) {
         threads("k_gather", ga, {B(bIdx), B(bXh), B(bXs)}, D / 8, nSlots);
         prof("exp gather");
         GemmEArgs g1{2 * FE, D, D, 2 * FE};
-        groups("k_gemm_moe", g1, {B(bXs), B(bWeGU), B(bHe), B(bTile)}, (2 * FE + TILE - 1) / TILE, nTiles, 128);
+        groups("k_gemm_moe", g1, {B(bXs), B(bWeGU), B(bHe), B(bTile)}, (2 * FE + 127) / 128, nTiles, 128);
         prof("exp gemm gu");
         ActArgs ea{nSlots, FE, 0, 0};
         threads("k_act", ea, {B(bHe), B(bAe)}, FE / 4, nSlots);
         prof("exp act");
         GemmEArgs g2{D, FE, FE, D};
-        groups("k_gemm_moe", g2, {B(bAe), B(bWeDN), B(bYe), B(bTile)}, (D + TILE - 1) / TILE, nTiles, 128);
+        groups("k_gemm_moe", g2, {B(bAe), B(bWeDN), B(bYe), B(bTile)}, (D + 127) / 128, nTiles, 128);
         prof("exp gemm dn");
     }
     MergeArgs ma{(uint32_t) N, 0, 0, 0};
@@ -1659,6 +1817,8 @@ bool EngineImpl::restore_checkpoint(int maxPos, bool needLogits) {
     }
     seq.resize(c.pos);
     spos.resize(c.pos);
+    ngLast.clear();
+    ngIndexed = 0;
     gdnPos = c.pos;
     mtpPos = c.pos;
     passPos = c.pos - 1; passN = 1; curRow = 0;
@@ -1699,21 +1859,13 @@ int32_t EngineImpl::mtp_run(const float * h, const int32_t * toks, int n, int po
         tag = "mtph";
         mixer(M.hDI, M.hUP, B(M.small, M.oHeadN * 4), n);
         mv(1, 0, headDraft, B(bXh, (size_t) (n - 1) * D * 2), D, B(bDraft), hp.vocab);
+        const uint32_t nch = ((uint32_t) hp.vocab + 1023u) / 1024u;
+        ArgProbArgs ap{(uint32_t) hp.vocab, nch, 0, 0};
+        groups("k_argmax_prob_part", ap, {B(bDraft), B(bArgPart)}, nch, 1, 32);
+        groups("k_argmax_prob_fin", ap, {B(bArgPart), B(bArgTok), B(bArgProb)}, 1, 1, 32);
         flush(true);
-        // argmax and its probability under the draft head
-        const float * l = (const float *) bDraft.contents;
-        float mx = 0;
-        vDSP_Length at = 0;
-        vDSP_maxvi(l, 1, &mx, &at, hp.vocab);
-        const float neg = -mx;
-        draftTmp.resize(hp.vocab);
-        vDSP_vsadd(l, 1, &neg, draftTmp.data(), 1, hp.vocab);
-        const int nn = hp.vocab;
-        vvexpf(draftTmp.data(), draftTmp.data(), &nn);
-        float z = 0;
-        vDSP_sve(draftTmp.data(), 1, &z, hp.vocab);
-        draftProb = 1.0f / z;
-        out = (int32_t) at;
+        draftProb = *(const float *) bArgProb.contents;
+        out = (int32_t) (*(const uint32_t *) bArgTok.contents);
     }
     bR = bRes;
     dec = wasDec;
@@ -1757,7 +1909,12 @@ int32_t EngineImpl::mtp_catch_up(const int32_t * next, bool full) {
         mt[nr++] = p < pos ? seq[p] : *next;
     }
     if (nr == 0) return -1;
-    const int32_t d = mtp_run(hin.data(), mt, nr, p0, full);
+    int off = 0;
+    while (nr - off > 4) {
+        mtp_run(hin.data() + (size_t) off * W, mt + off, 4, p0 + off, false);
+        off += 4;
+    }
+    const int32_t d = mtp_run(hin.data() + (size_t) off * W, mt + off, nr - off, p0 + off, full);
     mtpPos = p0 + nr;
     return d;
 }
@@ -1829,8 +1986,8 @@ bool EngineImpl::set_prompt(const std::vector<int32_t> & tokens, const std::func
     int done = 0;
     while (done < total) {
         const int left = total - done;
-        const bool viaDecode = allDecode || left <= 3 * BMAX;
-        const int n = allDecode ? 1 : viaDecode ? std::min(BMAX, left) : std::min(NB_, left);
+        const bool viaDecode = allDecode || left <= 3 * 4;
+        const int n = allDecode ? 1 : viaDecode ? std::min(4, left) : std::min(NB_, left);
         const bool last = done + n == total;
         const double tb = now_s();
         const int pos = (int) seq.size();
@@ -1867,6 +2024,47 @@ bool EngineImpl::set_prompt(const std::vector<int32_t> & tokens, const std::func
     }
 }
 
+static inline uint64_t ng_hash4(const int32_t * t, int n) {
+    uint64_t h = 1469598103934665603ull;
+    for (int i = 0; i < n; ++i) { h ^= (uint32_t) t[i]; h *= 1099511628211ull; h ^= h >> 29; }
+    return h;
+}
+
+void EngineImpl::ng_sync() {
+    const int NG = 3;
+    const int n = (int) seq.size();
+    if (n < ngIndexed) { ngLast.clear(); ngIndexed = 0; }
+    for (int e = std::max(ngIndexed, NG); e <= n; ++e) {
+        if (e > ngIndexed) ngLast[ng_hash4(seq.data() + e - NG, NG)] = e;
+    }
+    ngIndexed = n;
+}
+
+int EngineImpl::ng_draft(int32_t token, int32_t * out, int maxn, int minLen) {
+    const int NG = 3;
+    const int n = (int) seq.size();
+    if (maxn <= 0 || n + 1 < minLen) return 0;
+    ng_sync();
+    int32_t tail[NG];
+    for (int i = 0; i < NG - 1; ++i) tail[i] = seq[n - (NG - 1) + i];
+    tail[NG - 1] = token;
+    auto it = ngLast.find(ng_hash4(tail, NG));
+    if (it == ngLast.end()) return 0;
+    const int e = it->second;
+    if (e > n || e < NG) return 0;
+    int len = 0;
+    while (len < 32 && e - 1 - len >= 0) {
+        const int32_t a = seq[e - 1 - len];
+        const int32_t b = len == 0 ? token : seq[n - len];
+        if (a != b) break;
+        ++len;
+    }
+    if (len < minLen) return 0;
+    int k = 0;
+    while (k < maxn && e + k < n && seq[e + k] >= 0) { out[k] = seq[e + k]; ++k; }
+    return k;
+}
+
 void EngineImpl::append(int32_t token) {
     if ((int) seq.size() >= opt.max_ctx) throw std::runtime_error("engine: context is full");
     if (token < 0 || token >= hp.vocab) throw std::runtime_error("engine: append() takes vocabulary tokens only");
@@ -1889,59 +2087,77 @@ void EngineImpl::append(int32_t token) {
         toks[0] = token;
         int n = 1;
         const int room = std::min(opt.max_ctx - pos, BMAX);
-        int nDraft = hasMtp ? std::max(0, std::min(opt.draft, room - 1)) : 0;
-        // now and then a pass with a single draft, so that the cost of the further ones stays measured
-        if (nDraft > 1 && statPasses % 16 == 5 && !getenv("QW_DRAFT_MIN")) nDraft = 1;
+        // Zero-draft-cost verbatim context burst (e.g. code copying): when context matches >= 5 tokens
+        // and yields >= 3 valid continuations, skip the full MTP draft block and only keep its KV cache in sync.
+        int ngK = (ngOn && opt.draft > 0 && room >= 4) ? ng_draft(token, toks + 1, room - 1, 5) : 0;
+        ngK = ngK >= 7 ? 7 : ngK >= 3 ? 3 : 0;
         profT = now_s();
-        // the draft block first sees the true inputs up to this token, then drafts its successors
-        // (the first draft is always worth its cost; later ones only while the chain is likely to hold)
-        int32_t d = mtp_catch_up(&token, nDraft > 0);
-        float joint = 1.0f;
-        for (int k = 1; k < BMAX; ++k) { drPred[k] *= 0.98; drAcc[k] *= 0.98; }
-        if (lastPassMs > 0 && pos == passPos + curRow + 1) {      // the last pass gave curRow + 1 tokens
-            emaPassMs += 0.05 * (lastPassMs - emaPassMs);
-            emaYield += 0.05 * (curRow + 1 - emaYield);
+        if (ngK >= 3) {
+            if (hasMtp) mtp_catch_up(&token, false);
+            for (int k = 1; k <= ngK; ++k) { passProb[k] = 1.0f; ++statDr[k]; }
+            n += ngK;
+            const double tDraft = now_s() - profT;
+            const double tp = now_s();
+            forward(toks, n, pos, true, true, 1);
+            if (getenv("QW_TIME")) fprintf(stderr, "[time] append (ngram): %d rows, catchup %.2f ms, pass %.2f ms\n", n, tDraft * 1e3, (now_s() - tp) * 1e3);
+            if (profOn) profAcc["draft"] += tDraft;
+            ++statPasses;
+            statDrafted += n - 1;
+            prof_report("pass", n);
+        } else {
+            int nDraft = hasMtp ? std::max(0, std::min({opt.draft, 3, room - 1})) : 0;
+            // now and then a pass with a single draft, so that the cost of the further ones stays measured
+            if (nDraft > 1 && statPasses % 16 == 5 && !getenv("QW_DRAFT_MIN")) nDraft = 1;
+            // the draft block first sees the true inputs up to this token, then drafts its successors
+            // (the first draft is always worth its cost; later ones only while the chain is likely to hold)
+            int32_t d = mtp_catch_up(&token, nDraft > 0);
+            float joint = 1.0f;
+            for (int k = 1; k < BMAX; ++k) { drPred[k] *= 0.98; drAcc[k] *= 0.98; }
+            if (lastPassMs > 0 && pos == passPos + curRow + 1) {      // the last pass gave curRow + 1 tokens
+                emaPassMs += 0.05 * (lastPassMs - emaPassMs);
+                emaYield += 0.05 * (curRow + 1 - emaYield);
+            }
+            const double tAppend = now_s();
+            const float minOdds = getenv("QW_DRAFT_MIN") ? draftMin : (float) (draftCostMs * emaYield / emaPassMs);
+            const double rate = emaYield / emaPassMs;       // tokens per millisecond at the moment
+            const bool fixedMin = getenv("QW_DRAFT_MIN") != nullptr;
+            for (int k = 1; k < BMAX; ++k) drPredIn[k] *= 0.98;
+            while (nDraft > 0 && d >= 0) {
+                // the draft just computed goes into the pass if its row is likely to pay for itself
+                // (the first one always does: its evaluation came with the cache update)
+                const float jn = joint * draftProb;
+                if (n > 1 && !fixedMin && jn * draft_odds_in(n) < (float) (std::max(0.3, draftCostMs - emaMtpMs) * rate)) break;
+                passProb[n] = draftProb;
+                ++statDr[n];
+                drPredIn[n] += jn;
+                toks[n++] = d;
+                joint = jn;
+                // another draft costs its evaluation and a row
+                if (n > nDraft || joint * draft_odds(n) < minOdds) break;
+                drPred[n] += joint;
+                const double tm0 = now_s();
+                d = mtp_run((const float *) bMRes.contents, &toks[n - 1], 1, pos + n - 1, true);
+                emaMtpMs += 0.1 * ((now_s() - tm0) * 1e3 - emaMtpMs);
+            }
+            const double tDraft = now_s() - profT;
+            const double tp = now_s();
+            forward(toks, n, pos, true, true, 1);
+            if (getenv("QW_TIME")) fprintf(stderr, "[time] append: %d rows, drafting %.2f ms, pass %.2f ms\n", n, tDraft * 1e3, (now_s() - tp) * 1e3);
+            if (profOn) profAcc["draft"] += tDraft;
+            lastPassMs = (now_s() - tAppend) * 1e3;
+            emaRows[n] = nRows[n] ? emaRows[n] + 0.1 * (lastPassMs - emaRows[n]) : lastPassMs;
+            ++nRows[n];
+            // what a draft beyond the first costs, from the passes seen so far
+            if (nRows[2] >= 2) {
+                double c = 0;
+                for (int k = 3; k <= 4; ++k)
+                    if (nRows[k] >= 3) c = std::max(c, (emaRows[k] - emaRows[2]) / (k - 2));
+                if (c > 0) draftCostMs = std::max(0.5, c);
+            }
+            ++statPasses;
+            statDrafted += n - 1;
+            prof_report("pass", n);
         }
-        const double tAppend = now_s();
-        const float minOdds = getenv("QW_DRAFT_MIN") ? draftMin : (float) (draftCostMs * emaYield / emaPassMs);
-        const double rate = emaYield / emaPassMs;       // tokens per millisecond at the moment
-        const bool fixedMin = getenv("QW_DRAFT_MIN") != nullptr;
-        for (int k = 1; k < BMAX; ++k) drPredIn[k] *= 0.98;
-        while (nDraft > 0 && d >= 0) {
-            // the draft just computed goes into the pass if its row is likely to pay for itself
-            // (the first one always does: its evaluation came with the cache update)
-            const float jn = joint * draftProb;
-            if (n > 1 && !fixedMin && jn * draft_odds_in(n) < (float) (std::max(0.3, draftCostMs - emaMtpMs) * rate)) break;
-            passProb[n] = draftProb;
-            ++statDr[n];
-            drPredIn[n] += jn;
-            toks[n++] = d;
-            joint = jn;
-            // another draft costs its evaluation and a row
-            if (n > nDraft || joint * draft_odds(n) < minOdds) break;
-            drPred[n] += joint;
-            const double tm0 = now_s();
-            d = mtp_run((const float *) bMRes.contents, &toks[n - 1], 1, pos + n - 1, true);
-            emaMtpMs += 0.1 * ((now_s() - tm0) * 1e3 - emaMtpMs);
-        }
-        const double tDraft = now_s() - profT;
-        const double tp = now_s();
-        forward(toks, n, pos, true, true, 1);
-        if (getenv("QW_TIME")) fprintf(stderr, "[time] append: %d rows, drafting %.2f ms, pass %.2f ms\n", n, tDraft * 1e3, (now_s() - tp) * 1e3);
-        if (profOn) profAcc["draft"] += tDraft;
-        lastPassMs = (now_s() - tAppend) * 1e3;
-        emaRows[n] = nRows[n] ? emaRows[n] + 0.1 * (lastPassMs - emaRows[n]) : lastPassMs;
-        ++nRows[n];
-        // what a draft beyond the first costs, from the passes seen so far
-        if (nRows[2] >= 2) {
-            double c = 0;
-            for (int k = 3; k <= BMAX; ++k)
-                if (nRows[k] >= 3) c = std::max(c, (emaRows[k] - emaRows[2]) / (k - 2));
-            if (c > 0) draftCostMs = std::max(0.5, c);
-        }
-        ++statPasses;
-        statDrafted += n - 1;
-        prof_report("pass", n);
     }
     seq_push(&token, 1);
 }
@@ -1956,6 +2172,7 @@ EngineImpl::EngineImpl(const GGUF & gguf, const EngineOptions & o) : opt(o) {
     if (getenv("QW_WIDEK")) wideK = atoi(getenv("QW_WIDEK"));
     if (getenv("QW_DIRECTMAX")) directMax = atoi(getenv("QW_DIRECTMAX"));
     mixF32 = getenv("QW_MIX32") != nullptr;
+    fastExpI8 = getenv("QW_FP16_EXP") == nullptr;
     if (getenv("QW_GCOL")) gcol = atoi(getenv("QW_GCOL"));
     if (getenv("QW_MVR")) mvr = atoi(getenv("QW_MVR"));
     dev = MTLCreateSystemDefaultDevice();
@@ -1981,12 +2198,17 @@ EngineImpl::EngineImpl(const GGUF & gguf, const EngineOptions & o) : opt(o) {
         for (size_t i = 0; i < warm.size(); ++i) warm[i] = (int32_t) (1000 + 37 * i);
         const bool p = profOn;
         profOn = false;
+        ngOn = false;
         set_prompt(warm, nullptr);
         for (int i = 0; i < 6; ++i) append(warm[i]);
-        for (int n : {5, 3, 2}) {
+        for (int n : {4, 3, 2}) {
             std::vector<int32_t> w2(warm.begin(), warm.begin() + n);
             set_prompt(w2, nullptr);
             for (int i = 0; i < 3; ++i) append(warm[i]);
+            reset();
+        }
+        if (opt.draft > 0) {
+            forward(warm.data(), BMAX, 0, true, true, BMAX);
             reset();
         }
         // Drafting pays while the chance that a draft is accepted exceeds what it costs relative to a pass.
@@ -2007,9 +2229,9 @@ EngineImpl::EngineImpl(const GGUF & gguf, const EngineOptions & o) : opt(o) {
                 }
                 return best;
             };
-            const double t1 = time_append(0), t2 = time_append(1), t4 = time_append(BMAX - 1);
+            const double t1 = time_append(0), t2 = time_append(1), t4 = time_append(3);
             opt.draft = userDraft;
-            draftCostMs = std::max(0.5, (t4 - t2) / (BMAX - 2) * 1e3);
+            draftCostMs = std::max(0.5, (t4 - t2) / 2.0 * 1e3);
             emaPassMs = t2 * 1e3;
             emaYield = 1.8;
             lastPassMs = 0;
@@ -2021,6 +2243,7 @@ EngineImpl::EngineImpl(const GGUF & gguf, const EngineOptions & o) : opt(o) {
         }
         statPasses = statDrafted = statAccepted = 0;
         for (int i = 0; i < BMAX; ++i) statDr[i] = statAc[i] = 0;
+        ngOn = true;
         profOn = p;
         if (opt.verbose) fprintf(stderr, "engine: warm-up %.2fs\n", now_s() - t0);
     }
