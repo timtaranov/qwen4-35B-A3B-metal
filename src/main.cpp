@@ -51,8 +51,13 @@ void usage(const char * prog, const std::string & default_model) {
            "  --port N         port to listen on, 0 = any free port (default: 8080)\n"
            "  --ctx N          maximum context length in tokens (default: engine default)\n"
            "  --batch N        prompt-processing batch size (default: engine default)\n"
+           "  --low-mem        do not keep 8-bit copies of the experts for prompt processing (32 GB less\n"
+           "                   memory; they are then made per layer, for prompts of 385 tokens and more)\n"
+           "  --precise        process prompts with the experts' 16-bit weights instead of 8-bit copies:\n"
+           "                   output as in v0.3.0, prompts about 1.6x slower, no extra memory\n"
            "  --draft N        tokens drafted per generation pass by the draft (MTP) block, 0-3\n"
-           "                   (default 3; drafts are verified, so the output is the same for any N)\n"
+           "                   (default 3; a copy of earlier context can extend a pass to 7 tokens for any\n"
+           "                   N > 0; 0 turns drafting off.  Drafts are verified: the output is the same)\n"
            "  --mtp-model FILE take the draft (MTP) block from this GGUF instead of the model file\n"
            "                   (e.g. Qwen4-35B-A3B-mtp-Q8_0.gguf; the model files tested include one)\n"
            "  --engram FILE    take the n-gram embedding table from this GGUF instead of the model's second file\n"
@@ -128,6 +133,10 @@ int main(int argc, char ** argv) {
             int_value(eopt.max_ctx, 1);
         } else if (arg == "--batch" || arg == "-b") {
             int_value(eopt.batch, 1);
+        } else if (arg == "--low-mem") {
+            eopt.low_mem = true;
+        } else if (arg == "--precise") {
+            eopt.precise = true;
         } else if (arg == "--keep-wired") {
             int_value(eopt.keep_wired_s, 0);
         } else if (arg == "--keep-warm") {
