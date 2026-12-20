@@ -29,12 +29,13 @@ git clone https://github.com/timtaranov/qwen4-35B-A3B-metal && cd qwen4-35B-A3B-
 make                                              # builds ./qwen4-server
 
 mkdir -p models                                   # put both shards of a model file here, for example
-#   Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
-#   Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf
+#   Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf
+#   Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf
 #   Qwen4-35B-A3B-mmproj-BF16.gguf      its image encoder, 0.9 GB (optional)
 #   (from https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)
 
-./qwen4-server --verbose --model models/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+./qwen4-server --verbose --model models/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf \
+               --mtp-model models/Qwen4-35B-A3B-mtp-Q8_0.gguf \
                --mmproj models/Qwen4-35B-A3B-mmproj-BF16.gguf
 ```
 
