@@ -22,6 +22,7 @@ struct EngineOptions {
                                // (a ~20 us workload every 100 ms; 0 = off)
     bool low_mem = false;      // skip persistent INT8 expert prefill copies (~32 GB); expand on the fly instead
     bool precise = false;      // process prompts with the experts' 16-bit weights, as v0.3.0 did, instead of 8-bit copies
+    bool gen8 = false;         // generate from 8-bit copies of the 16-bit matrices (Q8_K_XL: faster, not exact)
     bool verbose = false;
 };
 

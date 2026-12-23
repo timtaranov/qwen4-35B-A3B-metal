@@ -340,6 +340,19 @@ inline void pack_nibbles32(const uint8_t * q, int shift, uint8_t * o) {
     for (int l = 0; l < 16; ++l) o[l] = (uint8_t) (((q[l] >> shift) & 0xF) | (((q[l + 16] >> shift) & 0xF) << 4));
 }
 
+// a row of K halves -> F_Q8S: per 16 weights, integers up to 127 times a scale
+inline void encode_q8s(const __fp16 * w, size_t K, uint8_t * dst) {
+    const size_t ng = K / 16;
+    int8_t * q = (int8_t *) (dst + ng * 2);
+    for (size_t g = 0; g < ng; ++g) {
+        float mx = 0;
+        for (int i = 0; i < 16; ++i) mx = std::max(mx, std::fabs((float) w[g * 16 + i]));
+        put_half(dst + g * 2, mx / 127.0f);
+        const float s = half_at(dst + g * 2);
+        for (int i = 0; i < 16; ++i) q[g * 16 + i] = (int8_t) (s > 0 ? std::max(-127.0f, std::min(127.0f, std::nearbyint((float) w[g * 16 + i] / s))) : 0);
+    }
+}
+
 // a row of K f32 weights -> F_H or F_Q8
 inline void encode_f32(const float * w, size_t K, int fmt, uint8_t * dst) {
     if (fmt == F_H) {
