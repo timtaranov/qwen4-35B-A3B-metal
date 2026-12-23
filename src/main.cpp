@@ -55,8 +55,10 @@ void usage(const char * prog, const std::string & default_model) {
            "                   memory; they are then made per layer, for prompts of 385 tokens and more)\n"
            "  --precise        process prompts with the experts' 16-bit weights instead of 8-bit copies:\n"
            "                   output as in v0.3.0, prompts about 1.6x slower, no extra memory\n"
+           "  --gen8           generate from 8-bit copies of the 16-bit layer matrices (excluding the output\n"
+           "                   head): faster with Q8_K_XL (~1.1 GB more memory, not exact); no use with Q4_K_M\n"
            "  --draft N        tokens drafted per generation pass by the draft (MTP) block, 0-3\n"
-           "                   (default 3; a copy of earlier context can extend a pass to 7 tokens for any\n"
+           "                   (default 3; a copy of earlier context can extend a pass to 11 tokens for any\n"
            "                   N > 0; 0 turns drafting off.  Drafts are verified: the output is the same)\n"
            "  --mtp-model FILE take the draft (MTP) block from this GGUF instead of the model file\n"
            "                   (e.g. Qwen4-35B-A3B-mtp-Q8_0.gguf; the model files tested include one)\n"
@@ -135,6 +137,8 @@ int main(int argc, char ** argv) {
             int_value(eopt.batch, 1);
         } else if (arg == "--low-mem") {
             eopt.low_mem = true;
+        } else if (arg == "--gen8") {
+            eopt.gen8 = true;
         } else if (arg == "--precise") {
             eopt.precise = true;
         } else if (arg == "--keep-wired") {

@@ -50,6 +50,7 @@ struct GatesArgs { uint32_t N, ldp, col, slot0, mask, pad0, pad1, pad2; };
 struct GPrepArgs { uint32_t N; int32_t pos0; uint32_t ldp, slot0, mask; float eps; uint32_t pad0, pad1; };
 struct HistArgs { uint32_t N, pos0, ldp, n0; };
 struct GdnArgs { uint32_t nSteps, slot0, mask, storeAfter, outFrom, ldo; float scale; uint32_t snapAfter; };
+struct GdnChunkArgs { uint32_t nChunks, ldo; float scale; uint32_t pad; };
 struct GPostArgs { uint32_t N, ldp, zcol, ldo; float eps; uint32_t pad0, pad1, pad2; };
 struct APrepArgs { uint32_t N, pos0, ldp, u0; float qscale, eps; uint32_t pad0, pad1; };
 struct MvArgs { uint32_t K, ldx, ldy, pad; };
@@ -85,7 +86,7 @@ struct B {
 
 const int HSLOTS = 32;     // position ring slots (kernels.metal)
 const int PSLOTS = 32;     // slots of the n-gram embedding ring (kernels.metal)
-const int BMAX = 8;        // max tokens per generation pass (kernels.metal)
+const int BMAX = 12;       // max tokens per generation pass (kernels.metal)
 const int TILE = 64;       // GEMM tile (kernels.metal)
 
 // ---- model description -----------------------------------------------------------------------------
@@ -111,6 +112,9 @@ struct Mat {
     id<MTLBuffer> buf;
     std::vector<Seg> segs;
     uint32_t rows = 0, K = 0;
+    id<MTLBuffer> f16;               // the whole matrix as FP16 rows, kept for prompt processing (nil: expanded per batch)
+    id<MTLBuffer> i8, i8Sc;          // persistent Hadamard-INT8 copy for fast prefill (when persistExpI8)
+    std::shared_ptr<Mat> exact;      // --gen8: the matrix as loaded, for batches, when there is no f16
     bool direct() const { return segs.size() == 1 && segs[0].fmt == F_H; }   // usable as an FP16 matrix as it is
 };
 
@@ -185,6 +189,7 @@ private:
     template <typename T>
     void threads(const char * name, const T & args, std::initializer_list<B> bufs, size_t tx, size_t ty);
     void gemm(const char * name, B bB, B bA, B bC, uint32_t N, uint32_t M, uint32_t K, uint32_t ldb, uint32_t ldc);
+    void gemm_i8(B bBQ, B bBS, const Mat & A, B bC, uint32_t N, uint32_t ldb, uint32_t ldc);
     int directMax = 384;                // batches up to this size use the experts without converting them to FP16
     int wideK = 2048;                   // generation mat-vec: rows at least this long use the one-unit-per-thread kernel
     int rankMax = 2048;                 // generation: with this many blocks or more, rank only the candidates
@@ -199,6 +204,12 @@ private:
         snprintf(k, sizeof k, "%s/%s", tag, name);
         return strcmp(k, skipKey) == 0;
     }
+    // Dispatches go to a concurrent encoder with a barrier before every one; par() drops the barrier before
+    // the next one, which must then not touch what the dispatches since the last barrier write (nor write what they read).
+    bool encConc = false, noBarrier = false;
+    bool concOn = true;                 // QW_SERIAL=1: serial encoders
+    int commitEvery = 4;                // generation: layers per command buffer, so that the GPU starts while the rest is encoded
+    void par() { noBarrier = true; }
     void fc(int b, int mode = 0, int fmt = 0) { fcB = b; fcMode = mode; fcFmt = fmt; }
 
     // ---- forward
@@ -245,6 +256,21 @@ private:
         std::vector<float> S, hist, ple, h, logits;
     };
     std::vector<Checkpoint> ckpts;
+    // Stashed session: protects a large coding conversation's KV cache & checkpoints when a small
+    // unrelated request (e.g. title generation / summary) temporarily arrives with no shared prefix.
+    struct SavedSession {
+        int nTok = 0;
+        std::vector<int32_t> seq;
+        std::vector<RPos> spos;
+        std::vector<Checkpoint> ckpts;
+        std::vector<std::vector<uint8_t>> kvK, kvV, kvI, kvP;
+        void clear() { nTok = 0; seq.clear(); spos.clear(); ckpts.clear(); kvK.clear(); kvV.clear(); kvI.clear(); kvP.clear(); }
+    };
+    SavedSession stash;
+    void reset_active();
+    void stash_active();
+    void restore_stash();
+    int ckptStride = 8192, ckptMax = 16;
     void save_checkpoint(bool promptEnd);
     void make_checkpoint(int pos, const float * S, const float * h, const float * lg);
     bool restore_checkpoint(int maxPos, bool needLogits = false);
@@ -270,11 +296,12 @@ private:
     double draftCostMs = 2.5, emaPassMs = 12.0, emaYield = 1.5, lastPassMs = 0;
     double emaRows[BMAX + 1] = {};                 // time of a pass with this many rows, drafting included
     int nRows[BMAX + 1] = {};
-    // Context 4-gram index for zero-draft-cost verbatim bursts (e.g., code editing)
-    std::unordered_map<uint64_t, int> ngLast;
+    // Context 3-gram index with multi-position recency ring for zero-draft-cost verbatim coding bursts
+    struct NgSlot { int pos[8]; int n = 0; };
+    std::unordered_map<uint64_t, NgSlot> ngLast;
     int ngIndexed = 0;
     void ng_sync();
-    int ng_draft(int32_t token, int32_t * out, int maxn, int minLen);
+    int ng_draft(int32_t token, int32_t * out, int maxn);
     float draft_odds(int k) const { return (float) ((drAcc[k] + 4.0) / (drPred[k] + 4.0)); }
     bool statOn = false;
     std::vector<float> draftTmp;
@@ -327,6 +354,9 @@ private:
     id<MTLLibrary> lib;
     std::map<std::string, id<MTLComputePipelineState>> pipes;
     id<MTLCommandBuffer> cb;
+    std::vector<id<MTLCommandBuffer>> inflight;     // committed, not yet checked for errors
+    id<MTLCommandBuffer> commit();
+    void wait_for(id<MTLCommandBuffer> c);
     id<MTLComputeCommandEncoder> enc;
 
     // dimensions
@@ -341,7 +371,7 @@ private:
     size_t wfCur = 0, wfCap = 0;
     id<MTLBuffer> bWeGU, bWeDN;      // expert scratch: Hadamard-INT8 (or FP16) [NE][gate FE | up FE][D] and [NE][D][FE]
     id<MTLBuffer> bWeGUSc, bWeDNSc;  // per-row scales for bWeGU / bWeDN when fastExpI8
-    id<MTLBuffer> bXhI8, bXhSc, bXsI8, bXsSc, bAeI8, bAeSc;
+    id<MTLBuffer> bXhI8, bXhSc, bXsI8, bXsSc, bAeI8, bAeSc, bOhI8, bOhSc, bActSI8, bActSSc;
     id<MTLBuffer> bArgPart, bArgTok, bArgProb;
 
     // recurrent state
@@ -364,6 +394,8 @@ private:
     id<MTLBuffer> bTl, bSc;          // generation: logits of the chosen experts, attention scores [BMAX * NH][TOPP * KP + KP]
     id<MTLBuffer> bLoD, bEx;         // generation: mixer low-rank values [BMAX][LIW] half, chosen experts [BMAX][NU]
     id<MTLBuffer> bPleF, bPleE, bPKey, bPVal, bPG, bPN, bLogits, bDummy;
+    id<MTLBuffer> bDChunk, bDSlot, bDActive;                    // decode coalesced experts for verbatim bursts
+    id<MTLBuffer> bGdnU, bGdnW, bGdnKt, bGdnQt, bGdnM, bGdnG;   // chunkwise parallel GDN prefill scratch
 };
 
 // ----------------------------------------------------------------------------------------------------
@@ -436,24 +468,42 @@ void EngineImpl::begin() {
     if (!cb) {
         rset_commit();
         cb = [queue commandBuffer];
-        enc = [cb computeCommandEncoder];
+        encConc = concOn;
+        enc = encConc ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent] : [cb computeCommandEncoder];
+        noBarrier = true;               // nothing to wait for yet inside this encoder
     }
 }
 
-void EngineImpl::flush(bool wait) {
-    if (!cb) return;
+id<MTLCommandBuffer> EngineImpl::commit() {
+    if (!cb) return nil;
     [enc endEncoding];
     [cb commit];
-    if (wait) {
-        [cb waitUntilCompleted];
-        if (cb.status == MTLCommandBufferStatusError) {
-            std::string msg = cb.error ? cb.error.localizedDescription.UTF8String : "unknown";
-            cb = nil; enc = nil;
-            throw std::runtime_error("engine: GPU command buffer failed: " + msg);
-        }
-    }
+    id<MTLCommandBuffer> c = cb;
+    inflight.push_back(c);
     cb = nil;
     enc = nil;
+    return c;
+}
+
+// wait for a command buffer (and so for all committed before it), and report the first failure among them
+void EngineImpl::wait_for(id<MTLCommandBuffer> c) {
+    auto it = std::find(inflight.begin(), inflight.end(), c);
+    if (it == inflight.end()) return;
+    const size_t n = (size_t) (it - inflight.begin()) + 1;
+    [c waitUntilCompleted];
+    std::string msg;
+    for (size_t i = 0; i < n; ++i) {
+        [inflight[i] waitUntilCompleted];
+        if (inflight[i].status == MTLCommandBufferStatusError && msg.empty())
+            msg = inflight[i].error ? inflight[i].error.localizedDescription.UTF8String : "unknown";
+    }
+    inflight.erase(inflight.begin(), inflight.begin() + n);
+    if (!msg.empty()) throw std::runtime_error("engine: GPU command buffer failed: " + msg);
+}
+
+void EngineImpl::flush(bool wait) {
+    commit();
+    if (wait && !inflight.empty()) wait_for(inflight.back());
 }
 
 template <typename T>
@@ -461,6 +511,8 @@ void EngineImpl::enc_setup(const char * name, const T & args, std::initializer_l
     begin();
     id<MTLComputePipelineState> ps = pipe(name, fcB, fcMode, fcFmt);
     fcB = -1; fcMode = 0; fcFmt = 0;
+    if (encConc && !noBarrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    noBarrier = false;
     [enc setComputePipelineState:ps];
     [enc setBytes:&args length:sizeof(T) atIndex:0];
     int i = 1;
@@ -470,7 +522,7 @@ void EngineImpl::enc_setup(const char * name, const T & args, std::initializer_l
 
 template <typename T>
 void EngineImpl::groups(const char * name, const T & args, std::initializer_list<B> bufs, size_t gx, size_t gy, size_t nthreads) {
-    if (gx == 0 || gy == 0 || skipped(name)) { fcB = -1; return; }
+    if (gx == 0 || gy == 0 || skipped(name)) { fcB = -1; noBarrier = false; return; }
     id<MTLComputePipelineState> ps;
     enc_setup(name, args, bufs, &ps);
     [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(nthreads, 1, 1)];
@@ -478,7 +530,7 @@ void EngineImpl::groups(const char * name, const T & args, std::initializer_list
 
 template <typename T>
 void EngineImpl::threads(const char * name, const T & args, std::initializer_list<B> bufs, size_t tx, size_t ty) {
-    if (tx == 0 || ty == 0 || skipped(name)) { fcB = -1; return; }
+    if (tx == 0 || ty == 0 || skipped(name)) { fcB = -1; noBarrier = false; return; }
     id<MTLComputePipelineState> ps;
     enc_setup(name, args, bufs, &ps);
     const size_t w = ps.threadExecutionWidth;
@@ -490,11 +542,18 @@ void EngineImpl::gemm(const char * name, B bB, B bA, B bC, uint32_t N, uint32_t 
     GemmArgs a{N, M, K, ldb, ldc, 0, 0, 0};
     if (strcmp(name, "k_gemm_hh_f") == 0 && N > 64 && M >= 128) {
         groups("k_gemm_hh_128", a, {bB, bA, bC}, (M + 127) / 128, (N + 127) / 128, 256);
+    } else if (strcmp(name, "k_gemm_hh_h") == 0 && N > 64 && M >= 128) {
+        groups("k_gemm_hh_128_h", a, {bB, bA, bC}, (M + 127) / 128, (N + 127) / 128, 256);
     } else {
         groups(name, a, {bB, bA, bC}, (M + 63) / 64, (N + 63) / 64, 128);
     }
 }
 
+
+void EngineImpl::gemm_i8(B bBQ, B bBS, const Mat & A, B bC, uint32_t N, uint32_t ldb, uint32_t ldc) {
+    GemmArgs a{N, A.rows, A.K, ldb, ldc, 0, 0, 0};
+    groups("k_gemm_i8", a, {bBQ, bBS, B(A.i8), B(A.i8Sc), bC}, (A.rows + 127) / 128, (N + 127) / 128, 256);
+}
 
 void EngineImpl::load_hparams(const GGUF & g) {
     const std::string arch = g.str("general.architecture");
@@ -755,6 +814,7 @@ void EngineImpl::load_weights(const GGUF & g) {
         });
     }
     const uint64_t physMem = [NSProcessInfo processInfo].physicalMemory;
+    if (physMem >= (96ull << 30)) { ckptStride = 4096; ckptMax = 24; }
     // Persistent 8-bit copies of the experts take 30 GiB on top of the weights: keep them when that still leaves
     // 30 GiB of this Mac's memory for the attention cache, snapshots and everything else, and never below 96 GB.
     // With 96 GB that means the Q4_K_M (22 + 30 + 30 = 82 GiB) and IQ2_M files but not Q8_K_XL (38 + 30 + 30 = 98).
@@ -878,6 +938,43 @@ void EngineImpl::load_weights(const GGUF & g) {
         }
     }
 
+    // Persistent copies of the other matrices that batches use: Hadamard-INT8 for the big dense projections
+    // (IN, IQK, OUT, SGU, SDN -> half the memory + 2x INT8 MPP speed), FP16 for mixers and PLE.
+    uint64_t keptF16 = 0;
+    if (persistExpI8 && !getenv("QW_NO_F16")) {
+        const bool denseI8 = !getenv("QW_NO_DENSE_I8");
+        std::vector<Mat *> f16Ms = {&hDI, &hUP}, i8Ms;
+        for (LayerW & L : layers) {
+            const bool mtp = &L == &layers.back() && hasMtp;
+            for (Mat * m : {&L.DIa, &L.UPa}) f16Ms.push_back(m);
+            if (mtp) {
+                for (Mat * m : {&L.IN, &L.IQK, &L.EH}) f16Ms.push_back(m);
+            } else {
+                for (Mat * m : {&L.DIf, &L.UPf, &L.PK, &L.PV}) f16Ms.push_back(m);
+                for (Mat * m : {&L.IN, &L.IQK, &L.OUT, &L.SGU, &L.SDN}) (denseI8 ? i8Ms : f16Ms).push_back(m);
+            }
+        }
+        uint64_t need = 0;
+        for (Mat * m : f16Ms) if (m->rows && !m->direct()) need += (uint64_t) m->rows * m->K * 2;
+        for (Mat * m : i8Ms) if (m->rows) need += (uint64_t) m->rows * m->K + (uint64_t) m->rows * 4;
+        if (physMem >= weightBytes + persistBytes + need + (30ull << 30)) {
+            for (Mat * m : f16Ms) {
+                if (!m->rows || m->direct()) continue;
+                m->f16 = new_buf((size_t) m->rows * m->K * 2 + 65536);
+                expand(*m, m->f16, 0);
+            }
+            for (Mat * m : i8Ms) {
+                if (!m->rows) continue;
+                m->i8 = new_buf((size_t) m->rows * m->K + 65536);
+                m->i8Sc = new_buf((size_t) m->rows * 4 + 4096);
+                expand_had_i8(*m, m->i8, m->i8Sc, 0);
+            }
+            flush(true);
+            keptF16 = need;
+        }
+        if (opt.verbose) fprintf(stderr, "engine: persistent batch copies of non-expert matrices: %.1f GiB%s\n", (double) need / (1ull << 30), keptF16 ? "" : " (not kept)");
+    }
+
     wfCap = (size_t) 160 << 20;
     bWf = new_buf(wfCap, true);
     if (!persistExpI8) {
@@ -891,7 +988,56 @@ void EngineImpl::load_weights(const GGUF & g) {
             bWeDN = new_buf((size_t) NE * D * FE * 2 + 65536, true);
         }
     }
-    const uint64_t inUse = weightBytes + (persistExpI8 ? persistBytes : 0);
+    // --gen8: generation reads the 16-bit matrices as 8-bit integers with a scale per 16 weights (batches keep the originals)
+    int64_t gen8Delta = 0;
+    if (opt.gen8) {
+        // {matrix, used in prompt batches, uses fp16() in batches}
+        struct G8Entry { Mat * m; bool batchUsed; bool usesFp16; };
+        std::vector<G8Entry> ms = {{&hDI, true, true}, {&hUP, true, true}};
+        for (LayerW & L : layers) {
+            const bool mtp = &L == &layers.back() && hasMtp;
+            for (Mat * m : {&L.DIa, &L.UPa, &L.IN, &L.IQK}) ms.push_back({m, true, true});
+            for (Mat * m : {&L.DIf, &L.UPf, &L.OUT, &L.SGU, &L.SDN}) ms.push_back({m, !mtp, true});
+            for (Mat * m : {&L.EG, &L.EU, &L.EDN}) ms.push_back({m, !mtp, false});
+            if (mtp) { ms.push_back({&L.EH, true, true}); ms.push_back({&L.hDI, false, false}); ms.push_back({&L.hUP, false, false}); }
+        }
+        for (auto [m, batchUsed, usesFp16] : ms) {
+            // Skip matrices without large 16-bit segments (avoids duplicating 8192-row quantized L.IN just for 64-row ssm_beta_alpha)
+            if (std::none_of(m->segs.begin(), m->segs.end(), [](const Seg & s) { return s.fmt == F_H && s.rows >= 256; })) continue;
+            const size_t K = m->K, per = 64;
+            Mat q;
+            q.K = m->K; q.rows = m->rows;
+            size_t off = 0;
+            for (Seg sg : m->segs) {
+                if (sg.fmt == F_H && sg.rows >= 256) sg.fmt = F_Q8S;
+                sg.off = off = (off + 15) & ~(size_t) 15;
+                off += (size_t) sg.rows * fmt_row_bytes(sg.fmt, K);
+                q.segs.push_back(sg);
+            }
+            q.buf = new_buf(off + 65536);
+            for (size_t i = 0; i < q.segs.size(); ++i) {
+                const Seg & from = m->segs[i], & to = q.segs[i];
+                const size_t rows = to.rows, rowB = fmt_row_bytes(to.fmt, K);
+                const uint8_t * src = (const uint8_t *) m->buf.contents + from.off;
+                uint8_t * dst = (uint8_t *) q.buf.contents + to.off;
+                if (from.fmt == to.fmt) { memcpy(dst, src, rows * rowB); continue; }
+                dispatch_apply((rows + per - 1) / per, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t ci) {
+                    for (size_t r = ci * per; r < std::min(rows, (ci + 1) * per); ++r) encode_q8s((const __fp16 *) src + r * K, K, dst + r * rowB);
+                });
+            }
+            // preserve persistent INT8 copy if built before --gen8
+            q.i8 = m->i8; q.i8Sc = m->i8Sc;
+            const size_t oldLen = m->buf.length;
+            // batches go on with the exact weights: the FP16 rows if there are any, else the matrix as loaded
+            if (!batchUsed) { drop_buf(m->buf); gen8Delta += (int64_t) off - (int64_t) oldLen; }
+            else if (usesFp16 && m->direct() && m->segs[0].off == 0) { q.f16 = m->buf; gen8Delta += (int64_t) off; }
+            else if (usesFp16 && m->f16) { q.f16 = m->f16; drop_buf(m->buf); gen8Delta += (int64_t) off - (int64_t) oldLen; }
+            else { q.exact = std::make_shared<Mat>(*m); gen8Delta += (int64_t) off; }
+            *m = std::move(q);
+        }
+        if (opt.verbose) fprintf(stderr, "engine: --gen8: %+.2f GB net for 8-bit generation copies of 16-bit matrices\n", (double) gen8Delta / 1e9);
+    }
+    const uint64_t inUse = (uint64_t) std::max<int64_t>(0, (int64_t) (weightBytes + (persistExpI8 ? persistBytes : 0) + keptF16) + gen8Delta);
     if (pleEmbd && !opt.low_mem && !getenv("QW_NO_PREFETCH") && physMem >= inUse + pleEmbd->nbytes + (16ull << 30)) {
         // Ask the OS to read the mmap'ed n-gram table into its page cache, so that generation does not wait for
         // the disk on a row it has not seen.  The call returns at once and the pages stay reclaimable.  With
@@ -954,7 +1100,7 @@ void EngineImpl::alloc_state() {
     bRope = new_buf(N * 64 * 4, true);
     bRopeP = new_buf((N / hp.KP + 2) * 64 * 4, true);
     bPI = new_buf(N * IQW * 4, true);
-    bQI = new_buf(N * hp.IH * hp.ID * 4, true);
+    bQI = new_buf(N * hp.IH * hp.ID * 2, true);
     bSelP = new_buf(N * hp.TOPP * 4, true);
     bRL = new_buf(N * (hp.NE + 1) * 4, true);
     bHs = new_buf(N * 2 * hp.FS * 4, true);
@@ -986,14 +1132,32 @@ void EngineImpl::alloc_state() {
         bXsSc = new_buf(SL * 4 + 4096, true);
         bAeI8 = new_buf(SL * hp.FE + 65536, true);
         bAeSc = new_buf(SL * 4 + 4096, true);
+        bOhI8 = new_buf(N * std::max(DQ, GV) + 65536, true);
+        bOhSc = new_buf(N * 4 + 4096, true);
+        bActSI8 = new_buf(N * hp.FS + 65536, true);
+        bActSSc = new_buf(N * 4 + 4096, true);
     }
     bArgPart = new_buf(((size_t) hp.vocab / 1024 + 2) * 16, true);
     bArgTok = new_buf(64, true);
     bArgProb = new_buf(64, true);
+    bDChunk = new_buf((size_t) BMAX * hp.NU * 4 * 4 + 256, true);
+    bDSlot = new_buf((size_t) BMAX * hp.NU * 4 + 256, true);
+    bDActive = new_buf(64, true);
+    {
+        const size_t maxCh = N / 64;
+        if (maxCh > 0) {
+            bGdnU = new_buf(maxCh * hp.GVH * 64 * hp.DS * 2, true);
+            bGdnW = new_buf(maxCh * hp.GVH * 64 * hp.DS * 2, true);
+            bGdnKt = new_buf(maxCh * hp.GVH * 64 * hp.DS * 2, true);
+            bGdnQt = new_buf(maxCh * hp.GVH * 64 * hp.DS * 2, true);
+            bGdnM = new_buf(maxCh * hp.GVH * 64 * 64 * 2, true);
+            bGdnG = new_buf(maxCh * hp.GVH * 4 + 4096, true);
+        }
+    }
     reset();
 }
 
-void EngineImpl::reset() {
+void EngineImpl::reset_active() {
     flush(true);
     ckpts.clear();
     seq.clear();
@@ -1010,6 +1174,62 @@ void EngineImpl::reset() {
     memset(bPleHist.contents, 0, bPleHist.length);
 }
 
+void EngineImpl::reset() {
+    reset_active();
+    stash.clear();
+}
+
+void EngineImpl::stash_active() {
+    const int nTok = (int) seq.size();
+    // Bound stash memory (~25 KB/tok -> <= 1.6 GB at 65K tokens) and skip tiny conversations
+    if (nTok < 1024 || nTok > 65536) return;
+    settle();
+    if (ckpts.empty() || ckpts.back().pos != nTok) save_checkpoint(false);
+    flush(true);
+    SavedSession s;
+    s.nTok = nTok;
+    s.seq = seq;
+    s.spos = spos;
+    s.ckpts = ckpts;
+    s.kvK.resize(nAttn); s.kvV.resize(nAttn); s.kvI.resize(nAttn); s.kvP.resize(nAttn);
+    const size_t bKV = (size_t) nTok * DKV * 2;
+    const size_t bI = (size_t) nTok * hp.ID * 4;
+    const size_t bP = (size_t) (nTok / hp.KP) * hp.ID * 2;
+    for (int v = 0; v < nAttn; ++v) {
+        s.kvK[v].resize(bKV); s.kvV[v].resize(bKV); s.kvI[v].resize(bI); s.kvP[v].resize(bP);
+    }
+    SavedSession * sp = &s;
+    dispatch_apply(nAttn, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t v) {
+        memcpy(sp->kvK[v].data(), kvK[v].contents, bKV);
+        memcpy(sp->kvV[v].data(), kvV[v].contents, bKV);
+        memcpy(sp->kvI[v].data(), kvI[v].contents, bI);
+        if (bP) memcpy(sp->kvP[v].data(), kvP[v].contents, bP);
+    });
+    stash = std::move(s);
+}
+
+void EngineImpl::restore_stash() {
+    if (stash.nTok <= 0) return;
+    flush(true);
+    ensure_kv(stash.nTok);
+    const size_t bKV = (size_t) stash.nTok * DKV * 2;
+    const size_t bI = (size_t) stash.nTok * hp.ID * 4;
+    const size_t bP = (size_t) (stash.nTok / hp.KP) * hp.ID * 2;
+    const SavedSession * sp = &stash;
+    dispatch_apply(nAttn, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t v) {
+        memcpy(kvK[v].contents, sp->kvK[v].data(), bKV);
+        memcpy(kvV[v].contents, sp->kvV[v].data(), bKV);
+        memcpy(kvI[v].contents, sp->kvI[v].data(), bI);
+        if (bP) memcpy(kvP[v].contents, sp->kvP[v].data(), bP);
+    });
+    seq = std::move(stash.seq);
+    spos = std::move(stash.spos);
+    ckpts = std::move(stash.ckpts);
+    const int nTok = stash.nTok;
+    stash.clear();
+    restore_checkpoint(nTok);
+}
+
 void EngineImpl::ensure_kv(int upto) {
     if (upto <= kvCap) return;
     int cap = std::max(kvCap, 8192);
@@ -1018,12 +1238,12 @@ void EngineImpl::ensure_kv(int upto) {
     const size_t KP = hp.KP, ID = hp.ID;
     for (int v = 0; v < nAttn; ++v) {
         id<MTLBuffer> k = new_buf((size_t) cap * DKV * 2, true), vv = new_buf((size_t) cap * DKV * 2, true);
-        id<MTLBuffer> ki = new_buf((size_t) cap * ID * 4, true), kp = new_buf((size_t) cap / KP * ID * 4, true);
+        id<MTLBuffer> ki = new_buf((size_t) cap * ID * 4, true), kp = new_buf((size_t) cap / KP * ID * 2, true);
         if (kvCap > 0) {
             memcpy(k.contents, kvK[v].contents, (size_t) kvCap * DKV * 2);
             memcpy(vv.contents, kvV[v].contents, (size_t) kvCap * DKV * 2);
             memcpy(ki.contents, kvI[v].contents, (size_t) kvCap * ID * 4);
-            memcpy(kp.contents, kvP[v].contents, (size_t) kvCap / KP * ID * 4);
+            memcpy(kp.contents, kvP[v].contents, (size_t) kvCap / KP * ID * 2);
         }
         drop_buf(kvK[v]); drop_buf(kvV[v]); drop_buf(kvI[v]); drop_buf(kvP[v]);
         kvK[v] = k; kvV[v] = vv; kvI[v] = ki; kvP[v] = kp;
@@ -1209,9 +1429,8 @@ void EngineImpl::expand(const Mat & M, id<MTLBuffer> dst, size_t dstOff, uint32_
 void EngineImpl::expand_had_i8(const Mat & M, id<MTLBuffer> dstQ, id<MTLBuffer> dstS, uint32_t rFrom, uint32_t rCount,
                                uint32_t dstRow0, uint32_t blk, uint32_t blkStride) {
     if (rCount == 0) rCount = M.rows - rFrom;
-    const bool isD = M.K == D;
-    const char * kn = isD ? "k_expand_had_i8_d" : "k_expand_had_i8_fe";
-    const size_t nt = isD ? 256 : 128;
+    const char * kn = M.K == 4096 ? "k_expand_had_i8_4096" : M.K == D ? "k_expand_had_i8_d" : "k_expand_had_i8_fe";
+    const size_t nt = M.K == (uint32_t) hp.FE ? 128 : 256;
     for (const Seg & sg : M.segs) {
         const uint32_t lo = std::max(sg.row0, rFrom), hi = std::min(sg.row0 + sg.rows, rFrom + rCount);
         if (lo >= hi) continue;
@@ -1228,12 +1447,19 @@ void EngineImpl::expand_had_i8(const Mat & M, id<MTLBuffer> dstQ, id<MTLBuffer> 
 
 // the matrix as f32 rows in the layer scratch
 B EngineImpl::fp32(const Mat & M) {
+    if (M.exact) return fp32(*M.exact);
     const size_t off = wfCur, bytes = ((size_t) M.rows * M.K * 4 + 63) & ~(size_t) 63;
     if (off + bytes > wfCap) throw std::runtime_error("engine: weight scratch overflow");
-    for (const Seg & sg : M.segs) {
-        XArgs a{sg.rows, M.K, sg.row0, sg.rows, 0, 0, 0, 0};
-        fc(0, 0, sg.fmt);
-        threads("k_expand_f", a, {B(M.buf, sg.off), B(bWf, off)}, M.K / 32, sg.rows);
+    if (M.f16) {
+        XArgs a{M.rows, M.K, 0, M.rows, 0, 0, 0, 0};
+        fc(0, 0, F_H);
+        threads("k_expand_f", a, {B(M.f16), B(bWf, off)}, M.K / 32, M.rows);
+    } else {
+        for (const Seg & sg : M.segs) {
+            XArgs a{sg.rows, M.K, sg.row0, sg.rows, 0, 0, 0, 0};
+            fc(0, 0, sg.fmt);
+            threads("k_expand_f", a, {B(M.buf, sg.off), B(bWf, off)}, M.K / 32, sg.rows);
+        }
     }
     wfCur += bytes;
     return B(bWf, off);
@@ -1241,6 +1467,8 @@ B EngineImpl::fp32(const Mat & M) {
 
 B EngineImpl::fp16(const Mat & M) {
     if (M.direct()) return B(M.buf, M.segs[0].off);
+    if (M.f16) return B(M.f16);
+    if (M.exact) return fp16(*M.exact);
     const size_t off = wfCur, bytes = ((size_t) M.rows * M.K * 2 + 63) & ~(size_t) 63;
     if (off + bytes > wfCap) throw std::runtime_error("engine: FP16 scratch overflow");
     expand(M, bWf, off);
@@ -1305,20 +1533,21 @@ void EngineImpl::mixer(const Mat & DI, const Mat & UP, B gamma, int N) {
         mv(N, 4, DI, B(bXn), W, B(bLI), LIW, B(bLoD));
         DMixArgs da{LIW, D, 0, 0};
         fc(N, 0, UP.segs[0].fmt);
-        groups("d_hc_mix", da, {B(UP.buf, UP.segs[0].off), B(bLoD), B(bR), gamma, B(bInv), B(bXh), B(bXf)}, D, 1, 32);
+        groups("d_hc_mix", da, {B(UP.buf, UP.segs[0].off), B(bLoD), B(bXn), B(bXh), B(bXf)}, D, 1, 32);
         return;
     }
+    HcMixArgs ma{(uint32_t) N, D, 0, 0};
     if (mixF32) {
         gemm("k_gemm_ff_f", B(bXnF), fp32(DI), B(bLI), N, DI.rows, W, W, LIW);
         threads("k_hc_lo", la, {B(bLI), B(bLo), B(bLoF)}, LR / 4, N);
         gemm("k_gemm_ff_f", B(bLoF), fp32(UP), B(bG), N, W, LR, LR, W);
+        threads("k_hc_mix", ma, {B(bR), gamma, B(bInv), B(bG), B(bXh), B(bXf)}, D / 4, N);
     } else {
         gemm("k_gemm_hh_f", B(bXn), fp16(DI), B(bLI), N, DI.rows, W, W, LIW);
         threads("k_hc_lo", la, {B(bLI), B(bLo), B(bLoF)}, LR / 4, N);
-        gemm("k_gemm_hh_f", B(bLo), fp16(UP), B(bG), N, W, LR, LR, W);
+        gemm("k_gemm_hh_h", B(bLo), fp16(UP), B(bG), N, W, LR, LR, W);
+        threads("k_hc_mix_h", ma, {B(bXn), B(bG), B(bXh), B(bXf)}, D / 4, N);
     }
-    HcMixArgs ma{(uint32_t) N, D, 0, 0};
-    threads("k_hc_mix", ma, {B(bR), gamma, B(bInv), B(bG), B(bXh), B(bXf)}, D / 4, N);
 }
 
 // n-gram embeddings into the residual
@@ -1343,24 +1572,40 @@ void EngineImpl::gdn_front(const LayerW & L, int N, int pos0, B P, uint32_t ldp,
     threads("k_gdn_gates", ga, {P, B(L.small, L.oDt * 4), B(L.small, L.oA * 4), GB}, hp.GVH, N);
     GPrepArgs pa{(uint32_t) N, pos0, ldp, slot0, mask, hp.eps, 0, 0};
     const size_t ho = (size_t) L.gi * HSLOTS * GC * 4;
+    par();               // gates and prep only share inputs; in a generation pass the history store too (it writes ring
+                         // slots prep does not read, in a batch it can overwrite them)
     groups("k_gdn_prep", pa, {P, B(L.small, L.oConv * 4), B(bHist, ho), CQ}, GC / hp.DS, N, 32);
     const int cnt = std::min(N, HSLOTS);
     HistArgs ha{(uint32_t) N, (uint32_t) pos0, ldp, (uint32_t) (N - cnt)};
+    if (dec) par();
     threads("k_hist_store", ha, {P, B(bHist, ho)}, GC / 4, cnt);
 }
 
 // attention over the cells the indexer selects.  Input bXh, output bOh (before the output projection).
 void EngineImpl::attention(const LayerW & L, int N, int pos0, int il, bool kvOnly) {
     const int KP = hp.KP, TOPP = hp.TOPP;
-    if (dec) mv(N, 0, L.IN, B(bXh), D, B(bP), AIN);
-    else gemm("k_gemm_hh_f", B(bXh), fp16(L.IN), B(bP), N, AIN, D, D, AIN);
+    if (dec) {
+        mv(N, 0, L.IN, B(bXh), D, B(bP), AIN);
+        par();
+        mv(N, 0, L.IQK, B(bXh), D, B(bPI), IQW);
+    } else if (N > 64 && L.IN.i8 && L.IQK.i8) {
+        XArgs qa{(uint32_t) N, D, 0, 0, 0, 0, 0, 0};
+        groups("k_had_quant_h_d", qa, {B(bXh), B(bXhI8), B(bXhSc)}, N, 1, 256);
+        gemm_i8(B(bXhI8), B(bXhSc), L.IN, B(bP), N, D, AIN);
+        par();
+        gemm_i8(B(bXhI8), B(bXhSc), L.IQK, B(bPI), N, D, IQW);
+    } else {
+        const B wi = fp16(L.IN), wq = fp16(L.IQK);
+        gemm("k_gemm_hh_f", B(bXh), wi, B(bP), N, AIN, D, D, AIN);
+        par();
+        gemm("k_gemm_hh_f", B(bXh), wq, B(bPI), N, IQW, D, D, IQW);
+    }
     APrepArgs a{(uint32_t) N, (uint32_t) pos0, AIN, 0, 1.0f / sqrtf((float) hp.DH), hp.eps, 0, 0};
     groups("k_attn_prep", a, {B(bP), B(L.small, L.oQN * 4), B(L.small, L.oKN * 4), B(bRope), B(bQG), B(kvK[L.ai]), B(kvV[L.ai])},
            hp.NH + 2 * hp.NKV, N, 32);
     prof("attn in");
     // indexer: queries, raw keys into the cache, pooled keys of the blocks this batch completes
-    if (dec) mv(N, 0, L.IQK, B(bXh), D, B(bPI), IQW);
-    else gemm("k_gemm_hh_f", B(bXh), fp16(L.IQK), B(bPI), N, IQW, D, D, IQW);
+    par();
     IdxArgs ia{(uint32_t) N, (uint32_t) pos0, IQW, hp.eps};
     groups("k_idx_prep", ia, {B(bPI), B(L.small, L.oIQN * 4), B(bRope), B(bQI), B(kvI[L.ai])}, hp.IH + 1, N, 32);
     const int b0 = pos0 / KP, b1 = (pos0 + N) / KP;
@@ -1383,7 +1628,11 @@ void EngineImpl::attention(const LayerW & L, int N, int pos0, int il, bool kvOnl
         for (int n0 = nDense; n0 < N; n0 += chunk) {
             const int cn = std::min(chunk, N - n0);
             ScoreArgs sa{(uint32_t) n0, (uint32_t) cn, (uint32_t) nPool, (uint32_t) ldS, 1.0f / sqrtf((float) hp.ID), 0, 0, 0};
-            threads("k_idx_score", sa, {B(bQI), B(kvP[L.ai]), B(bScore)}, nPool, cn);
+            if (!dec && cn >= 16) {
+                groups("k_idx_score_mpp", sa, {B(bQI), B(kvP[L.ai]), B(bScore)}, (nPool + 63) / 64, (cn + 63) / 64, 128);
+            } else {
+                groups("k_idx_score_dec", sa, {B(bQI), B(kvP[L.ai]), B(bScore)}, nPool, 1, 32);
+            }
             if (gpuRank && nPool < rankMax) {
                 RankArgs ra{(uint32_t) pos0, (uint32_t) n0, (uint32_t) ldS, 0};
                 groups("d_idx_rank", ra, {B(bScore), B(bSelP)}, nPool, cn, 32);
@@ -1397,19 +1646,8 @@ void EngineImpl::attention(const LayerW & L, int N, int pos0, int il, bool kvOnl
                 groups("d_idx_rankf", ra, {B(bScore), B(bSelP), B(bThr)}, nPool, cn, 32);
                 continue;
             }
-            flush(true);
-            const float * S = (const float *) bScore.contents;
-            int32_t * sel = (int32_t *) bSelP.contents;
-            dispatch_apply(cn, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
-                const int n = n0 + (int) i;
-                const int nv = (pos0 + n + 1) / KP;      // complete blocks this token sees
-                const float * s = S + i * (size_t) ldS;
-                std::vector<int32_t> ix(nv);
-                for (int j = 0; j < nv; ++j) ix[j] = j;
-                std::nth_element(ix.begin(), ix.begin() + TOPP, ix.end(),
-                                 [s](int32_t x, int32_t y) { return s[x] != s[y] ? s[x] > s[y] : x < y; });
-                memcpy(sel + (size_t) (n - nDense) * TOPP, ix.data(), (size_t) TOPP * 4);
-            });
+            RankArgs ra{(uint32_t) pos0, (uint32_t) n0, (uint32_t) ldS, (uint32_t) (n0 - nDense)};
+            groups("k_idx_topk", ra, {B(bScore), B(bSelP)}, cn, 1, 256);
         }
         if (dumpF) dump("indexer_score", il, B(bScore), nPool, ldS, std::min(chunk, N - nDense), false);
     }
@@ -1417,9 +1655,9 @@ void EngineImpl::attention(const LayerW & L, int N, int pos0, int il, bool kvOnl
     if (dec) {
         const uint32_t ldS = (uint32_t) (TOPP * KP + KP + 4);
         DAttnArgs da{(uint32_t) N, (uint32_t) pos0, (uint32_t) nDense, AIN, DQ, ldS, 0, 0};
-        threads("d_attn_score", da, {B(bQG), B(kvK[L.ai]), B(bSelP), B(bSc)}, std::min<size_t>(ldS - 4, pos0 + N), (size_t) N * hp.NH);
+        groups("d_attn_score_gqa", da, {B(bQG), B(kvK[L.ai]), B(bSelP), B(bSc)}, std::min<size_t>(ldS - 4, pos0 + N), (size_t) N * hp.NKV, 32);
         groups("d_attn_soft", da, {B(bSc)}, (size_t) N * hp.NH, 1, 32);
-        groups("d_attn_out", da, {B(bSc), B(kvV[L.ai]), B(bSelP), B(bP), B(bOh)}, hp.DH / 16, (size_t) N * hp.NH, 32);
+        groups("d_attn_out_gqa", da, {B(bSc), B(kvV[L.ai]), B(bSelP), B(bP), B(bOh)}, hp.DH / 8, (size_t) N * hp.NKV * 2, 32);
         return;
     }
     ASelArgs sa{(uint32_t) N, (uint32_t) pos0, AIN, (uint32_t) nDense, DQ, 0, 0, 0};
@@ -1427,7 +1665,8 @@ void EngineImpl::attention(const LayerW & L, int N, int pos0, int il, bool kvOnl
         groups("k_attn_mpp", sa, {B(bQG), B(kvK[L.ai]), B(kvV[L.ai]), B(bP), B(bOh)}, (nDense + 31) / 32, hp.NH, 256);
     }
     if (nDense < N) {
-        groups("k_attn_sel", sa, {B(bQG), B(kvK[L.ai]), B(kvV[L.ai]), B(bP), B(bSelP), B(bOh)}, hp.NKV, N - nDense, hp.NH / hp.NKV * 32);
+        if (nDense > 0) par();
+        groups("k_attn_sel", sa, {B(bQG), B(kvK[L.ai]), B(kvV[L.ai]), B(bP), B(bSelP), B(bOh)}, hp.NKV, N - nDense, 128);
     }
 }
 
@@ -1435,52 +1674,89 @@ void EngineImpl::attention(const LayerW & L, int N, int pos0, int il, bool kvOnl
 void EngineImpl::experts(const LayerW & L, int N, int il) {
     const uint32_t NE = hp.NE, NU = hp.NU, FE = hp.FE, FS = hp.FS;
     if (dec) {
-        // generation: everything stays on the GPU
+        // generation: everything stays on the GPU.  The shared expert runs beside the routing and the gate projection.
         RouterArgs ra{(uint32_t) N, NE + 1, 0, 0};
-        groups("k_router", ra, {B(bXf), B(L.router), B(bRL)}, NE + 1, N, 32);
-        groups("d_route", ra, {B(bRL), B(bEx), B(bTl)}, NE, N, 32);
-        threads("d_route_w", ra, {B(bRL), B(bTl), B(bWg)}, NU + 1, N);
-        mv(N, 0, L.SGU, B(bXh), D, B(bHs), FS, B(bDummy), 0, FS);
-        mv(N, 3, L.SGU, B(bXh), D, B(bActS), FS, B(bHs), FS, FS);
-        mv(N, 0, L.SDN, B(bActS), FS, B(bYsh), D);
         MvXArgs xa{D, D, FE, FE};
-        fc(1, 0, L.EG.segs[0].fmt);
-        groups("d_mv_x", xa, {B(L.EG.buf, L.EG.segs[0].off), B(bXh), B(bHe), B(bDummy), B(bEx)}, FE / mvr, (size_t) N * NU, 32);
-        fc(1, 3, L.EU.segs[0].fmt);
-        groups("d_mv_x", xa, {B(L.EU.buf, L.EU.segs[0].off), B(bXh), B(bHe), B(bAe), B(bEx)}, FE / mvr, (size_t) N * NU, 32);
-        ExpDnArgs ea{D, 0, 0, 0};
-        fc(1, 0, L.EDN.segs[0].fmt);
-        groups("d_exp_dn", ea, {B(L.EDN.buf, L.EDN.segs[0].off), B(bAe), B(bEx), B(bWg), B(bYsh), B(bA)}, D / mvr, N, 32);
+        groups("k_router", ra, {B(bXf), B(L.router), B(bRL)}, NE + 1, N, 32);
+        par();
+        mv(N, 0, L.SGU, B(bXh), D, B(bHs), FS, B(bDummy), 0, FS);
+        groups("d_route", ra, {B(bRL), B(bEx), B(bTl)}, NE, N, 32);
+        par();
+        mv(N, 3, L.SGU, B(bXh), D, B(bActS), FS, B(bHs), FS, FS);
+        threads("d_route_w", ra, {B(bRL), B(bTl), B(bWg)}, NU + 1, N);
+        par();
+        mv(N, 0, L.SDN, B(bActS), FS, B(bYsh), D);
+        if (N >= 6) {
+            // Verbatim burst pass (N >= 6): coalesce slots by expert so shared experts' weights are read once per pass
+            par();
+            groups("d_route_coalesce", ra, {B(bEx), B(bDChunk), B(bDSlot), B(bDActive)}, 1, 1, NE);
+            fc(0, 0, L.EG.segs[0].fmt);
+            groups("d_mv_x_coal", xa, {B(L.EG.buf, L.EG.segs[0].off), B(bXh), B(bHe), B(bDummy), B(bDChunk), B(bDSlot), B(bDActive)}, FE / mvr, (size_t) N * NU, 32);
+            fc(0, 3, L.EU.segs[0].fmt);
+            groups("d_mv_x_coal", xa, {B(L.EU.buf, L.EU.segs[0].off), B(bXh), B(bHe), B(bAe), B(bDChunk), B(bDSlot), B(bDActive)}, FE / mvr, (size_t) N * NU, 32);
+            MvXArgs xb{FE, FE, D, D};
+            fc(1, 0, L.EDN.segs[0].fmt);
+            groups("d_mv_x_coal", xb, {B(L.EDN.buf, L.EDN.segs[0].off), B(bAe), B(bYe), B(bDummy), B(bDChunk), B(bDSlot), B(bDActive)}, D / mvr, (size_t) N * NU, 32);
+            MergeArgs ma{(uint32_t) N, 0, 0, 0};
+            threads("d_moe_merge", ma, {B(bYe), B(bYsh), B(bWg), B(bA)}, D / 4, N);
+        } else {
+            par();
+            fc(1, 0, L.EG.segs[0].fmt);
+            groups("d_mv_x", xa, {B(L.EG.buf, L.EG.segs[0].off), B(bXh), B(bHe), B(bDummy), B(bEx)}, FE / mvr, (size_t) N * NU, 32);
+            fc(1, 3, L.EU.segs[0].fmt);
+            groups("d_mv_x", xa, {B(L.EU.buf, L.EU.segs[0].off), B(bXh), B(bHe), B(bAe), B(bEx)}, FE / mvr, (size_t) N * NU, 32);
+            ExpDnArgs ea{D, 0, 0, 0};
+            fc(1, 0, L.EDN.segs[0].fmt);
+            groups("d_exp_dn", ea, {B(L.EDN.buf, L.EDN.segs[0].off), B(bAe), B(bEx), B(bWg), B(bYsh), B(bA)}, D / mvr, N, 32);
+        }
         return;
     }
-    gemm("k_gemm_ff_f", B(bXf), B(L.router), B(bRL), N, NE + 1, D, D, NE + 1);
-    prof("router");
-    gemm("k_gemm_hh_f", B(bXh), fp16(L.SGU), B(bHs), N, 2 * FS, D, D, 2 * FS);
-    ActArgs ca{(uint32_t) N, FS, 0, 0};
-    threads("k_act", ca, {B(bHs), B(bActS)}, FS / 4, N);
-    gemm("k_gemm_hh_f", B(bActS), fp16(L.SDN), B(bYsh), N, D, FS, FS, D);
-    prof("shared exp");
     // Small batches use the experts straight from their quantized rows; larger ones use persistent
     // Hadamard-INT8 experts (zero expand cost) or on-the-fly Hadamard-INT8 / FP16 expansion (--low-mem).
     const bool usePersist = persistExpI8 && L.guI8 && L.dnI8;
     const bool direct = N <= (usePersist ? 64 : directMax);
     const bool all = !direct && !usePersist && (size_t) N * NU >= (size_t) NE * 4;
-    if (!direct && fastExpI8) {
+    const bool shI8 = !direct && fastExpI8 && L.SGU.i8 && L.SDN.i8;
+    const B wgu = shI8 ? B(bDummy) : fp16(L.SGU);
+    const B wdn = shI8 ? B(bDummy) : fp16(L.SDN);
+    gemm("k_gemm_ff_f", B(bXf), B(L.router), B(bRL), N, NE + 1, D, D, NE + 1);
+    id<MTLCommandBuffer> routerCb = commit();      // the CPU sorts the routes while the GPU does the shared expert
+    prof("router");
+    if (shI8) {
         XArgs qa{(uint32_t) N, D, 0, 0, 0, 0, 0, 0};
         groups("k_had_quant_h_d", qa, {B(bXh), B(bXhI8), B(bXhSc)}, N, 1, 256);
+        gemm_i8(B(bXhI8), B(bXhSc), L.SGU, B(bHs), N, D, 2 * FS);
+        ActArgs ca{(uint32_t) N, FS, 0, 0};
+        groups("k_act_i8", ca, {B(bHs), B(bActSI8), B(bActSSc)}, N, 1, 128);
+        gemm_i8(B(bActSI8), B(bActSSc), L.SDN, B(bYsh), N, FS, D);
+    } else {
+        gemm("k_gemm_hh_f", B(bXh), wgu, B(bHs), N, 2 * FS, D, D, 2 * FS);
+        if (!direct && fastExpI8) {
+            XArgs qa{(uint32_t) N, D, 0, 0, 0, 0, 0, 0};
+            par();
+            groups("k_had_quant_h_d", qa, {B(bXh), B(bXhI8), B(bXhSc)}, N, 1, 256);
+        }
+        ActArgs ca{(uint32_t) N, FS, 0, 0};
+        threads("k_act", ca, {B(bHs), B(bActS)}, FS / 4, N);
+        gemm("k_gemm_hh_f", B(bActS), wdn, B(bYsh), N, D, FS, FS, D);
     }
+    prof("shared exp");
+    const Mat & EG = L.EG.exact ? *L.EG.exact : L.EG;
+    const Mat & EU = L.EU.exact ? *L.EU.exact : L.EU;
+    const Mat & EDN = L.EDN.exact ? *L.EDN.exact : L.EDN;
     if (all) {
         if (fastExpI8) {
-            expand_had_i8(L.EG, bWeGU, bWeGUSc, 0, 0, 0, FE, 2 * FE);
-            expand_had_i8(L.EU, bWeGU, bWeGUSc, 0, 0, FE, FE, 2 * FE);
-            expand_had_i8(L.EDN, bWeDN, bWeDNSc, 0);
+            expand_had_i8(EG, bWeGU, bWeGUSc, 0, 0, 0, FE, 2 * FE);
+            expand_had_i8(EU, bWeGU, bWeGUSc, 0, 0, FE, FE, 2 * FE);
+            expand_had_i8(EDN, bWeDN, bWeDNSc, 0);
         } else {
-            expand(L.EG, bWeGU, 0, 0, 0, 0, FE, 2 * FE);
-            expand(L.EU, bWeGU, 0, 0, 0, FE, FE, 2 * FE);
-            expand(L.EDN, bWeDN, 0);
+            expand(EG, bWeGU, 0, 0, 0, 0, FE, 2 * FE);
+            expand(EU, bWeGU, 0, 0, 0, FE, FE, 2 * FE);
+            expand(EDN, bWeDN, 0);
         }
     }
-    flush(true);
+    commit();
+    if (routerCb && !inflight.empty()) wait_for(routerCb);
     prof("expand exp");
 
     // routing: softmax over the experts, the NU best, their weights renormalised
@@ -1538,14 +1814,14 @@ void EngineImpl::experts(const LayerW & L, int N, int il) {
         for (uint32_t i = 0; i < nSlots; ++i) self[i] = (int32_t) i;
         prof("route cpu");
         MvCArgs c1{D, D, FE, FE};
-        fc(0, 0, L.EG.segs[0].fmt);
-        groups("k_mv_c", c1, {B(L.EG.buf, L.EG.segs[0].off), B(bXh), B(bHe), B(bDummy), B(bTile), B(bIdx)}, FE / 2, nTiles, 32);
-        fc(0, 3, L.EU.segs[0].fmt);
-        groups("k_mv_c", c1, {B(L.EU.buf, L.EU.segs[0].off), B(bXh), B(bHe), B(bAe), B(bTile), B(bIdx)}, FE / 2, nTiles, 32);
+        fc(0, 0, EG.segs[0].fmt);
+        groups("k_mv_c", c1, {B(EG.buf, EG.segs[0].off), B(bXh), B(bHe), B(bDummy), B(bTile), B(bIdx)}, FE / 2, nTiles, 32);
+        fc(0, 3, EU.segs[0].fmt);
+        groups("k_mv_c", c1, {B(EU.buf, EU.segs[0].off), B(bXh), B(bHe), B(bAe), B(bTile), B(bIdx)}, FE / 2, nTiles, 32);
         prof("exp gemm gu");
         MvCArgs c2{FE, FE, D, D};
-        fc(0, 0, L.EDN.segs[0].fmt);
-        groups("k_mv_c", c2, {B(L.EDN.buf, L.EDN.segs[0].off), B(bAe), B(bYe), B(bDummy), B(bTile), B(bSelf)}, D / 2, nTiles, 32);
+        fc(0, 0, EDN.segs[0].fmt);
+        groups("k_mv_c", c2, {B(EDN.buf, EDN.segs[0].off), B(bAe), B(bYe), B(bDummy), B(bTile), B(bSelf)}, D / 2, nTiles, 32);
         prof("exp gemm dn");
     } else if (fastExpI8) {
         id<MTLBuffer> guQ = usePersist ? L.guI8 : bWeGU;
@@ -1555,9 +1831,9 @@ void EngineImpl::experts(const LayerW & L, int N, int il) {
         if (!usePersist && !all)
             for (uint32_t e = 0; e < NE; ++e) {
                 if (!cnt[e]) continue;
-                expand_had_i8(L.EG, bWeGU, bWeGUSc, e * FE, FE, e * 2 * FE);
-                expand_had_i8(L.EU, bWeGU, bWeGUSc, e * FE, FE, e * 2 * FE + FE);
-                expand_had_i8(L.EDN, bWeDN, bWeDNSc, e * D, D, e * D);
+                expand_had_i8(EG, bWeGU, bWeGUSc, e * FE, FE, e * 2 * FE);
+                expand_had_i8(EU, bWeGU, bWeGUSc, e * FE, FE, e * 2 * FE + FE);
+                expand_had_i8(EDN, bWeDN, bWeDNSc, e * D, D, e * D);
             }
         prof("route cpu");
         GatherArgs ga{nSlots, D, 0, 0};
@@ -1576,9 +1852,9 @@ void EngineImpl::experts(const LayerW & L, int N, int il) {
         if (!all)
             for (uint32_t e = 0; e < NE; ++e) {
                 if (!cnt[e]) continue;
-                expand(L.EG, bWeGU, 0, e * FE, FE, e * 2 * FE);
-                expand(L.EU, bWeGU, 0, e * FE, FE, e * 2 * FE + FE);
-                expand(L.EDN, bWeDN, 0, e * D, D, e * D);
+                expand(EG, bWeGU, 0, e * FE, FE, e * 2 * FE);
+                expand(EU, bWeGU, 0, e * FE, FE, e * 2 * FE + FE);
+                expand(EDN, bWeDN, 0, e * D, D, e * D);
             }
         prof("route cpu");
         GatherArgs ga{nSlots, D, 0, 0};
@@ -1624,11 +1900,32 @@ void EngineImpl::layer(const LayerW & L, int il, const int32_t * toks, int N, in
                        1.0f / sqrtf((float) hp.DS), 0};
             groups("k_gdn", ga, {CQ, GB, S, B(bO), snap}, hp.DS / gcol, hp.GVH, 32);
         } else {
-            gemm("k_gemm_hh_f", B(bXh), fp16(L.IN), B(bP), N, GIN, D, D, GIN);
+            // (not overlapped with the history store: next to it k_gdn runs almost twice as long)
+            if (N > 64 && L.IN.i8) {
+                XArgs qa{(uint32_t) N, D, 0, 0, 0, 0, 0, 0};
+                groups("k_had_quant_h_d", qa, {B(bXh), B(bXhI8), B(bXhSc)}, N, 1, 256);
+                gemm_i8(B(bXhI8), B(bXhSc), L.IN, B(bP), N, D, GIN);
+            } else {
+                gemm("k_gemm_hh_f", B(bXh), fp16(L.IN), B(bP), N, GIN, D, D, GIN);
+            }
             prof("gemm in");
             gdn_front(L, N, pos0, B(bP), GIN, B(bCQ), B(bGB), 0, 0xffffffffu);
-            GdnArgs ga{(uint32_t) N, 0, 0xffffffffu, (uint32_t) N, 0, GV, 1.0f / sqrtf((float) hp.DS), (uint32_t) snapAt};
-            groups("k_gdn", ga, {B(bCQ), B(bGB), S, B(bO), snap}, hp.DS / gcol, hp.GVH, 32);
+            // the chunks end before the snapshot, which only k_gdn takes
+            const uint32_t limit = snapAt > 0 ? (uint32_t) snapAt - 1 : (uint32_t) N;
+            const uint32_t nChunks = limit / 64;
+            const uint32_t nFull = nChunks * 64;
+            if (nChunks >= 2) {
+                GdnChunkArgs ca{nChunks, GV, 1.0f / sqrtf((float) hp.DS), 0};
+                groups("k_gdn_chunk_prep", ca, {B(bCQ), B(bGB), B(bGdnU), B(bGdnW), B(bGdnKt), B(bGdnQt), B(bGdnM), B(bGdnG)}, nChunks, hp.GVH, 128);
+                groups("k_gdn_chunk_recur", ca, {B(bGdnU), B(bGdnW), B(bGdnKt), B(bGdnQt), B(bGdnM), B(bGdnG), S, B(bO)}, 4, hp.GVH, 128);
+            }
+            const uint32_t done = nChunks >= 2 ? nFull : 0;
+            if (done < (uint32_t) N) {
+                const uint32_t rem = (uint32_t) N - done;
+                const uint32_t remSnap = snapAt > (int) done ? (uint32_t) (snapAt - (int) done) : 0;
+                GdnArgs ga{rem, done, 0xffffffffu, rem, 0, GV, 1.0f / sqrtf((float) hp.DS), remSnap};
+                groups("k_gdn", ga, {B(bCQ), B(bGB), S, B(bO, (size_t) done * GV * 4), snap}, hp.DS / gcol, hp.GVH, 32);
+            }
         }
         GPostArgs pa{(uint32_t) N, GIN, GC, GV, hp.eps, 0, 0, 0};
         groups("k_gdn_post", pa, {B(bO), B(bP), B(L.small, L.oSN * 4), B(bOh)}, hp.GVH, N, 32);
@@ -1640,7 +1937,11 @@ void EngineImpl::layer(const LayerW & L, int il, const int32_t * toks, int N, in
         if (dumpF) dump("attn_gated", il, B(bOh), DQ, DQ, N, true);
     }
     if (dec) mv(N, 0, L.OUT, B(bOh), DQ, B(bA), D);
-    else gemm("k_gemm_hh_f", B(bOh), fp16(L.OUT), B(bA), N, D, DQ, DQ, D);
+    else if (N > 64 && L.OUT.i8) {
+        XArgs qa{(uint32_t) N, DQ, 0, 0, 0, 0, 0, 0};
+        groups("k_had_quant_h_4096", qa, {B(bOh), B(bOhI8), B(bOhSc)}, N, 1, 256);
+        gemm_i8(B(bOhI8), B(bOhSc), L.OUT, B(bA), N, DQ, D);
+    } else gemm("k_gemm_hh_f", B(bOh), fp16(L.OUT), B(bA), N, D, DQ, DQ, D);
     pending = true;
     prof("gemm out");
     if (dumpF) {
@@ -1676,7 +1977,6 @@ void EngineImpl::forward(const int32_t * toks, int N, int pos0, bool wantLogits,
     if (!dec && gdnPos != pos0) throw std::runtime_error("engine: internal error (batch after an unsettled pass)");
     profT = now_s();
     const double profT0 = profT;
-    const int commitEvery = getenv("QW_COMMIT") ? atoi(getenv("QW_COMMIT")) : 0;
     // the residual starts as HC copies of the token embedding
     {
         float * r = (float *) bRes.contents;
@@ -1794,7 +2094,7 @@ void EngineImpl::make_checkpoint(int pos, const float * S, const float * h, cons
     ckpts.push_back(std::move(c));
     std::sort(ckpts.begin(), ckpts.end(), [](const Checkpoint & a, const Checkpoint & b) { return a.pos < b.pos; });
     // bound memory (about 65 MB each): keep the newest two, thin out the rest where they are densest
-    while (ckpts.size() > 16) {
+    while ((int) ckpts.size() > ckptMax) {
         size_t victim = 0;
         int best = INT32_MAX;
         for (size_t i = 0; i + 2 < ckpts.size(); ++i) {
@@ -1946,6 +2246,7 @@ int32_t EngineImpl::mtp_catch_up(const int32_t * next, bool full) {
 void EngineImpl::mv(int Bn, int mode, const Mat & Wm, B x, uint32_t ldx, B y, uint32_t ldy, B aux, uint32_t rFrom, uint32_t rCount) {
     if (rCount == 0) rCount = Wm.rows - rFrom;
     MvArgs a{Wm.K, ldx, ldy, 0};
+    bool first = true;
     for (const Seg & sg : Wm.segs) {
         const uint32_t lo = std::max(sg.row0, rFrom), hi = std::min(sg.row0 + sg.rows, rFrom + rCount);
         if (lo >= hi) continue;
@@ -1956,6 +2257,8 @@ void EngineImpl::mv(int Bn, int mode, const Mat & Wm, B x, uint32_t ldx, B y, ui
         const bool wide = (int) Wm.K >= wideK && Wm.K % 1024 == 0;
         const char * kn = wide ? "d_mv_w" : "d_mv";
         const size_t gx = wide ? hi - lo : (hi - lo) / mvr, nt = wide ? Wm.K / 32 : 32;
+        if (!first) par();                   // segments write disjoint rows
+        first = false;
         if (mode == 3) groups(kn, a, {w, x, B(aux.buf, aux.off + rel * 4), B(y.buf, y.off + rel * 2)}, gx, 1, nt);
         else groups(kn, a, {w, x, B(y.buf, y.off + rel * 4), B(aux.buf, mode == 4 ? aux.off + rel * 2 : aux.off)}, gx, 1, nt);
     }
@@ -1983,6 +2286,19 @@ bool EngineImpl::set_prompt(const std::vector<int32_t> & tokens, const std::func
     size_t common = 0;
     while (common < seq.size() && common < tokens.size() && seq[common] == tokens[common]) ++common;
     flush(true);
+    // If a stashed session shares a much longer prefix (e.g. returning to the main coding chat after a
+    // short auxiliary request like title generation), restore it instead of re-prefilling from scratch.
+    if (stash.nTok > 0) {
+        size_t sCommon = 0;
+        while (sCommon < stash.seq.size() && sCommon < tokens.size() && stash.seq[sCommon] == tokens[sCommon]) ++sCommon;
+        if (sCommon > common && sCommon >= 256) {
+            const double tr = now_s();
+            restore_stash();
+            common = sCommon;
+            if (opt.verbose) fprintf(stderr, "engine: restored stashed session (%zu tokens, common prefix %zu) in %.1f ms\n",
+                                     seq.size(), common, (now_s() - tr) * 1e3);
+        }
+    }
     tm = EngineTimings{};
     // the same prompt again (regenerate): the prompt-end snapshot carries its logits
     if (common == tokens.size() && restore_checkpoint((int) common, true)) {
@@ -1995,7 +2311,12 @@ bool EngineImpl::set_prompt(const std::vector<int32_t> & tokens, const std::func
     if (keep < seq.size()) {
         const double tr = now_s();
         const size_t had = seq.size();
-        if (keep == 0 || !restore_checkpoint((int) keep)) reset();
+        if (keep == 0 || !restore_checkpoint((int) keep)) {
+            // Before wiping a large conversation for an unrelated prompt, stash it so the next turn resumes fast.
+            // (keep is rarely 0: chat prompts share at least the template's first tokens)
+            if (seq.size() >= 1024 && seq.size() >= stash.seq.size()) stash_active();
+            reset_active();
+        }
         if (opt.verbose) fprintf(stderr, "engine: rollback %zu -> %zu tokens (common prefix %zu) in %.1f ms\n",
                                  had, seq.size(), common, (now_s() - tr) * 1e3);
     } else {
@@ -2038,7 +2359,7 @@ bool EngineImpl::set_prompt(const std::vector<int32_t> & tokens, const std::func
         done += n;
         prof_report(viaDecode ? "decode (prompt tail)" : "prefill batch", n);
         if (last) save_checkpoint(true);
-        else if (!viaDecode && (ckpts.empty() || (int) seq.size() - ckpts.back().pos >= 8192)) save_checkpoint(false);
+        else if (!viaDecode && (ckpts.empty() || (int) seq.size() - ckpts.back().pos >= ckptStride)) save_checkpoint(false);
         if (opt.verbose) fprintf(stderr, "engine: %s %d tokens in %.1f ms\n", viaDecode ? "decoded" : "batch of", n, (now_s() - tb) * 1e3);
         tm.prompt_tokens = done;
         tm.prompt_ms = (now_s() - t0) * 1e3;
@@ -2060,33 +2381,44 @@ void EngineImpl::ng_sync() {
     const int n = (int) seq.size();
     if (n < ngIndexed) { ngLast.clear(); ngIndexed = 0; }
     for (int e = std::max(ngIndexed, NG); e <= n; ++e) {
-        if (e > ngIndexed) ngLast[ng_hash4(seq.data() + e - NG, NG)] = e;
+        if (e > ngIndexed) {
+            NgSlot & sl = ngLast[ng_hash4(seq.data() + e - NG, NG)];
+            sl.pos[sl.n & 7] = e;
+            ++sl.n;
+        }
     }
     ngIndexed = n;
 }
 
-int EngineImpl::ng_draft(int32_t token, int32_t * out, int maxn, int minLen) {
+int EngineImpl::ng_draft(int32_t token, int32_t * out, int maxn) {
     const int NG = 3;
     const int n = (int) seq.size();
-    if (maxn <= 0 || n + 1 < minLen) return 0;
+    if (maxn <= 0 || n + 1 < 4) return 0;
     ng_sync();
     int32_t tail[NG];
     for (int i = 0; i < NG - 1; ++i) tail[i] = seq[n - (NG - 1) + i];
     tail[NG - 1] = token;
     auto it = ngLast.find(ng_hash4(tail, NG));
     if (it == ngLast.end()) return 0;
-    const int e = it->second;
-    if (e > n || e < NG) return 0;
-    int len = 0;
-    while (len < 32 && e - 1 - len >= 0) {
-        const int32_t a = seq[e - 1 - len];
-        const int32_t b = len == 0 ? token : seq[n - len];
-        if (a != b) break;
-        ++len;
+    const NgSlot & sl = it->second;
+    const int cnt = std::min(sl.n, 8);
+    int bestE = -1, bestLen = 0;
+    for (int j = 0; j < cnt; ++j) {
+        const int e = sl.pos[(sl.n - 1 - j) & 7];       // newest first
+        if (e > n || e < NG) continue;
+        int len = 0;
+        while (len < 32 && e - 1 - len >= 0) {
+            const int32_t a = seq[e - 1 - len];
+            const int32_t b = len == 0 ? token : seq[n - len];
+            if (a != b) break;
+            ++len;
+        }
+        if (len > bestLen) { bestLen = len; bestE = e; }
     }
-    if (len < minLen) return 0;
+    if (bestLen < 4 || bestE < 0) return 0;
+    const int lim = std::min(maxn, bestLen >= 5 ? maxn : 4);
     int k = 0;
-    while (k < maxn && e + k < n && seq[e + k] >= 0) { out[k] = seq[e + k]; ++k; }
+    while (k < lim && bestE + k < n && seq[bestE + k] >= 0) { out[k] = seq[bestE + k]; ++k; }
     return k;
 }
 
@@ -2112,10 +2444,11 @@ void EngineImpl::append(int32_t token) {
         toks[0] = token;
         int n = 1;
         const int room = std::min(opt.max_ctx - pos, BMAX);
-        // Zero-draft-cost verbatim context burst (e.g. code copying): when context matches >= 5 tokens
-        // and yields >= 3 valid continuations, skip the full MTP draft block and only keep its KV cache in sync.
-        int ngK = (ngOn && opt.draft > 0 && room >= 4) ? ng_draft(token, toks + 1, room - 1, 5) : 0;
-        ngK = ngK >= 7 ? 7 : ngK >= 3 ? 3 : 0;
+        // Zero-draft-cost verbatim context burst (e.g. code copying/editing): when context matches >= 4 tokens
+        // across the recent occurrence ring and yields >= 3 continuations, skip the full MTP draft block and
+        // verify up to BMAX-1 (11) tokens in one pass.
+        int ngK = (ngOn && opt.draft > 0 && room >= 4) ? ng_draft(token, toks + 1, room - 1) : 0;
+        ngK = ngK >= 11 ? 11 : ngK >= 7 ? 7 : ngK >= 3 ? 3 : 0;
         profT = now_s();
         if (ngK >= 3) {
             if (hasMtp) mtp_catch_up(&token, false);
@@ -2199,9 +2532,15 @@ EngineImpl::EngineImpl(const GGUF & gguf, const EngineOptions & o) : opt(o) {
     if (getenv("QW_RANKMAX")) rankMax = atoi(getenv("QW_RANKMAX"));
     if (getenv("QW_WIDEK")) wideK = atoi(getenv("QW_WIDEK"));
     if (getenv("QW_DIRECTMAX")) directMax = atoi(getenv("QW_DIRECTMAX"));
+    if (getenv("QW_COMMIT")) commitEvery = atoi(getenv("QW_COMMIT"));
+    concOn = getenv("QW_SERIAL") == nullptr;
     mixF32 = getenv("QW_MIX32") != nullptr;
     fastExpI8 = !opt.precise && getenv("QW_FP16_EXP") == nullptr;
-    if (getenv("QW_GCOL")) gcol = atoi(getenv("QW_GCOL"));
+    if (getenv("QW_GCOL")) {
+        gcol = atoi(getenv("QW_GCOL"));
+        if (gcol < 4 || gcol % 4 != 0 || 128 % gcol != 0)
+            throw std::runtime_error("engine: QW_GCOL must be a multiple of 4 dividing 128");
+    }
     if (getenv("QW_MVR")) mvr = atoi(getenv("QW_MVR"));
     dev = MTLCreateSystemDefaultDevice();
     if (!dev) throw std::runtime_error("engine: no Metal device");
@@ -2236,8 +2575,10 @@ EngineImpl::EngineImpl(const GGUF & gguf, const EngineOptions & o) : opt(o) {
             reset();
         }
         if (opt.draft > 0) {
-            forward(warm.data(), BMAX, 0, true, true, BMAX);
-            reset();
+            for (int n : {8, BMAX}) {
+                forward(warm.data(), n, 0, true, true, n);
+                reset();
+            }
         }
         // Drafting pays while the chance that a draft is accepted exceeds what it costs relative to a pass.
         // Measure both on this machine.
