@@ -4,13 +4,15 @@ A single-model inference server for [Qwen4-35B-A3B](https://huggingface.co/unslo
 on Apple silicon, with an OpenAI-compatible API and image input.
 It is written from scratch for this one model and for Metal: it does not link llama.cpp or ggml.
 
-On the machine it was built on (M5 Max, 128 GB) it processes prompts at 4,470–5,120 tokens per
-second and generates at 104–179 tokens per second, depending on the model file and context length.
-On the same files llama.cpp does 1,630–2,020 and 77–120 with its own drafting on, 59–97 without.
+On the machine it was built on (M5 Max, 128 GB) it processes prompts at 5,090–5,940 tokens per
+second and generates at 123–205 tokens per second, depending on the model file and context length;
+speeds above 188 need the less exact `--fast`. On the same files llama.cpp does 1,630–2,020 and 77–120 with
+its own drafting on, 59–97 without.
 
-![Speed on an M5 Max by model file, with llama.cpp in brackets. UD-Q8_K_XL: prompt processing 4,470–4,980 tok/s (1,680–1,890), generation 104–135 (77–90). UD-Q4_K_M: 4,560–5,120 (1,630–1,890), 121–171 (93–118). UD-IQ2_M: 4,600–5,020 (1,730–2,020), 108–179 (102–120).](docs/speed.png)
+![Speed on an M5 Max by model file, with llama.cpp below. UD-Q8_K_XL: prompt processing 5,090–5,760 tok/s (1,680–1,890), generation 123–189 (77–90). UD-Q4_K_M: 5,120–5,890 (1,630–1,890), 134–197 (93–118). UD-IQ2_M: 5,260–5,940 (1,730–2,020), 152–205 (102–120). The upper generation values are with --fast.](docs/speed.png)
 
-*Ranges over 2.3K–100K tokens of context, both with drafting on; the full tables are under [Speed](#speed).*
+*Ranges over 2.3K–100K tokens of context, all with drafting on. For generation, the lower
+value is the default and the upper one is with `--fast`, which is less exact. The full tables are under [Speed](#speed).*
 
 > **Experimental.** It runs one model architecture only, and has only ever been run on one
 > machine, an M5 Max. Other Apple silicon Macs should work but are untested, and the kernels are
@@ -21,9 +23,8 @@ On the same files llama.cpp does 1,630–2,020 and 77–120 with its own draftin
 - An Apple silicon Mac with macOS 27 or later: the kernels are built for Metal 4.1, which older
   systems do not have.
 - Xcode command-line tools (`clang++`, `make`) and `python3`.
-- Memory: 57–73 GB depending on the model file on a Mac with 96 GB or more, 26–42 GB on smaller
-  Macs and with `--low-mem`, plus the context cache
-  ([by file](docs/design.md#model-files-and-memory)).
+- Memory: 26–40 GB depending on the model file, plus the context and prompt caches: 36–50 GB after
+  requests of up to 100K tokens ([by file](docs/design.md#model-files-and-memory)).
 - A GGUF of Qwen4-35B-A3B (GGUF architecture `qwen4exp`), both shards in the same folder.
 
 ## Quick start
@@ -38,7 +39,9 @@ mkdir -p models                                   # put both shards of a model f
 #   Qwen4-35B-A3B-mmproj-BF16.gguf      its image encoder, 0.9 GB (optional)
 #   (from https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)
 
-./qwen4-server --verbose --model models/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf \
+./qwen4-server --verbose \
+               --fast # optional fast mode with lossy 4-bit precision for higher performance
+               --model models/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf \
                --mmproj models/Qwen4-35B-A3B-mmproj-BF16.gguf
 ```
 
@@ -87,9 +90,8 @@ the n-gram table (`--engram`) and the draft block (`--mtp-model`).
 | `--draft N` | 3 | Tokens the model's draft block may guess per generation pass (0–3). A copy of earlier context can extend a pass to 11 guesses for any N above 0. Guesses are verified, so the output is the same for any N; 0 turns drafting off |
 | `--ctx N` | 262144 | Context limit in tokens |
 | `--batch N` | 4096 | Prompt-processing batch size |
-| `--low-mem` | off | Do not keep the [8-bit expert copies](docs/design.md#8-bit-experts-in-prompt-processing) (32 GB less) and do not read the n-gram table ahead. The experts are still multiplied in 8 bits; prompts are 30–45% slower. Macs with less than 96 GB always run this way |
-| `--precise` | off | Process prompts with 16-bit weights instead of 8-bit copies: output closer to llama.cpp's, prompts slower, no extra memory |
-| `--gen8` | off | Generate from 8-bit copies of the 16-bit layer matrices (excluding the output head): about 15% faster with `UD-Q8_K_XL` (~1.1 GB more memory, [not exact](docs/design.md#8-bit-generation---gen8)); no use with `UD-Q4_K_M` |
+| `--precise` | off | Exact weights everywhere: prompts are processed in 16 bits, about 20% slower, and 16-bit matrices stay 16-bit in generation. Turns `--fast` off |
+| `--fast` | off | Generate from [4-bit copies](docs/design.md#4-bit-generation---fast) of the output head and all large matrices except the experts: 11–25% faster without drafting, less exact. Prompt processing is unchanged. Turns `--precise` off |
 | `--host`, `--port` | 127.0.0.1, 8080 | Listen address |
 | `--alias`, `--api-key`, `--verbose` | `qwen4-35b-a3b` | Model id in the API, required bearer token, engine logging |
 | `--keep-warm S`, `--keep-wired S` | 600, 1800 | Keep the GPU awake / its memory wired after a request |
@@ -109,9 +111,9 @@ Prompt processing, by prompt length in tokens:
 
 | File | 2.3K context | llama.cpp | 40K context | llama.cpp | 100K context | llama.cpp |
 |---|---|---|---|---|---|---|
-| `UD-Q8_K_XL` | **4,980 tok/s** | 1,890 tok/s | **4,620 tok/s** | 1,850 tok/s | **4,470 tok/s** | 1,680 tok/s |
-| `UD-Q4_K_M` | **5,120 tok/s** | 1,870 tok/s | **4,730 tok/s** | 1,890 tok/s | **4,560 tok/s** | 1,630 tok/s |
-| `UD-IQ2_M` | **5,020 tok/s** | 2,020 tok/s | **4,740 tok/s** | 1,960 tok/s | **4,600 tok/s** | 1,730 tok/s |
+| `UD-Q8_K_XL` | **5,760 tok/s** | 1,890 tok/s | **5,510 tok/s** | 1,850 tok/s | **5,090 tok/s** | 1,680 tok/s |
+| `UD-Q4_K_M` | **5,890 tok/s** | 1,870 tok/s | **5,590 tok/s** | 1,890 tok/s | **5,120 tok/s** | 1,630 tok/s |
+| `UD-IQ2_M` | **5,940 tok/s** | 2,020 tok/s | **5,640 tok/s** | 1,960 tok/s | **5,260 tok/s** | 1,730 tok/s |
 
 Generation after that prompt (range over two requests, run twice up to 40K). The llama.cpp column is with its
 drafting on (`--spec-type draft-mtp`, which uses the same draft block); its default is in
@@ -119,35 +121,47 @@ brackets.
 
 | File | 2.3K context | llama.cpp | 40K context | llama.cpp | 100K context | llama.cpp |
 |---|---|---|---|---|---|---|
-| `UD-Q8_K_XL` | **118–134 tok/s** | 81–85 (68) | **120–135 tok/s** | 79–90 (65) | **104–108 tok/s** | 77–86 (60) |
-| `UD-Q4_K_M` | **158–171 tok/s** | 107 (82–86) | **147–166 tok/s** | 109–118 (81) | **121–122 tok/s** | 93–96 (73) |
-| `UD-IQ2_M` | **150–179 tok/s** | 115–120 (97) | **131–173 tok/s** | 108–119 (91) | **108–122 tok/s** | 102–115 (82) |
+| `UD-Q8_K_XL` | **133–146 tok/s** | 81–85 (68) | **123–138 tok/s** | 79–90 (65) | **132 tok/s** | 77–86 (60) |
+| `UD-Q4_K_M` | **150–157 tok/s** | 107 (82–86) | **135–142 tok/s** | 109–118 (81) | **134–147 tok/s** | 93–96 (73) |
+| `UD-IQ2_M` | **160–172 tok/s** | 115–120 (97) | **152–188 tok/s** | 108–119 (91) | **157 tok/s** | 102–115 (82) |
 
-- **Prompt processing is 2.4–2.8x llama.cpp.** The large matrices are multiplied in 8 bits, which
-  is not exact: 4.9% error in the logits in a controlled comparison with llama.cpp. `--precise`
-  selects 16 bits (0.7%) at 2,800–3,200 tok/s
-  ([details](docs/design.md#8-bit-experts-in-prompt-processing)).
-- **Generation is mostly 1.3–1.5x llama.cpp with its drafting on (about level for `UD-IQ2_M` at
-  100K), and 1.4–2x its default.** Each
+With `--fast`, the same requests:
+
+| File | Prompt, 2.3K | Generation, 2.3K | Prompt, 40K | Generation, 40K | Prompt, 100K | Generation, 100K |
+|---|---|---|---|---|---|---|
+| `UD-Q8_K_XL` | 5,810 tok/s | **148–168 tok/s** | 5,450 tok/s | **152–189 tok/s** | 4,960 tok/s | **124–146 tok/s** |
+| `UD-Q4_K_M` | 5,930 tok/s | **181–192 tok/s** | 5,630 tok/s | **160–197 tok/s** | 5,230 tok/s | **164–166 tok/s** |
+| `UD-IQ2_M` | 5,970 tok/s | **167–187 tok/s** | 5,650 tok/s | **154–205 tok/s** | 5,210 tok/s | **137–153 tok/s** |
+
+- **Prompt processing is 2.9–3.1x llama.cpp.** The large matrices other than the experts are
+  multiplied in 8 bits, which is not exact: 5.7% error in the logits in a controlled comparison
+  with llama.cpp. `--precise` selects 16 bits (0.6%) at 4,490–4,630 tok/s
+  ([details](docs/design.md#8-bit-prompt-processing)).
+- **Generation is 1.2–1.7x llama.cpp with its drafting on, and 1.7–2.2x its default.** Each
   pass evaluates the new token plus guesses for the ones after it; the gain comes from guesses
-  being accepted, so it varies with the text. With `--draft 0` the three files generate at about
-  79, 105 and 114 tok/s at 2.3K and 77, 102 and 111 at 40K.
-- **Copying is fastest:** text that repeats a stretch of the context comes back at 260–290
-  tok/s.
-- **Short prompts** cost more per token than long ones: 49 tokens take 0.11–0.18 s, 200 tokens
-  0.14 s, 575 tokens 0.19 s.
+  being accepted, so it varies with the text.
+- **`--fast` helps `UD-Q4_K_M` and `UD-Q8_K_XL` most.** Without drafting (`--draft 0`, 14K context)
+  the three files generate at 97, 105 and 117 tok/s by default and at 116, 130 and 130 with
+  `--fast`. With `UD-IQ2_M` the gain is small, and at 100K this test was slower with it. It costs
+  accuracy: 10% error in the logits instead of 5.7%, and in a 64-token test the most likely token
+  changed 2–7 times instead of 0–1.
+- **Copying is fastest:** text that repeats a stretch of the context comes back at 275–303 tok/s
+  (287–306 with `--fast`).
+- **Short prompts** cost more per token than long ones: 32 tokens take 0.07 s, 155 tokens
+  0.09 s, 495 tokens 0.13 s.
 - **Follow-up turns:** adding a short message to a cached conversation re-processes only the new
-  tokens (17 tokens: 0.07 s, 115 tokens: 0.14 s). Sending the same prompt again takes a
+  tokens (16 tokens: 0.06 s, 141 tokens: 0.09 s). Sending the same prompt again takes a
   millisecond.
 
 ## Limitations
 
-- One model architecture, one request at a time. One conversation is cached, plus one set aside.
+- One model architecture, one request at a time. The current conversation is cached, plus up to
+  eight earlier ones.
 - Text and images only; images must be sent inline (base64).
 - No grammar-constrained output; `tool_choice: "required"` behaves like `"auto"`.
 - An edit inside a long conversation re-processes from the nearest earlier snapshot.
-- Output is close to llama.cpp's but not the same text, and the large matrices are multiplied in 8
-  bits during prompt processing by default, which is not exact (`--precise` selects 16 bits).
+- Output is close to llama.cpp's but not the same text, and by default the large matrices are
+  multiplied in 8 bits, which is not exact (`--precise` keeps the file's own precision).
 
 [docs/design.md](docs/design.md#limitations-in-detail) has the details and the measurements.
 

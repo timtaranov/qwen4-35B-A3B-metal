@@ -533,4 +533,41 @@ inline void encode_row(uint32_t type, const uint8_t * src, size_t r, size_t K, i
     }
 }
 
+// Decode one row of an engine row format (F_H, F_Q8, F_Q8S, F_N5) -> f32 (used by --fast load-time re-encoding).
+inline void decode_engine_row(int fmt, const uint8_t * src, size_t K, float * out) {
+    const size_t nb = K / 32;
+    if (fmt == F_H) {
+        for (size_t i = 0; i < K; ++i) out[i] = half_at(src + i * 2);
+    } else if (fmt == F_Q8) {
+        const int8_t * q = (const int8_t *) (src + nb * 2);
+        for (size_t u = 0; u < nb; ++u) {
+            const float s = half_at(src + u * 2);
+            for (int k = 0; k < 32; ++k) out[u * 32 + k] = s * (float) q[u * 32 + k];
+        }
+    } else if (fmt == F_Q8S) {
+        const int8_t * q = (const int8_t *) (src + nb * 4);
+        for (size_t g = 0; g < K / 16; ++g) {
+            const float s = half_at(src + g * 2);
+            for (int k = 0; k < 16; ++k) out[g * 16 + k] = s * (float) q[g * 16 + k];
+        }
+    } else if (fmt == F_N5) {
+        const uint8_t * hd = src;
+        const uint8_t * qh = src + nb * 4;
+        const uint8_t * qs = src + nb * 8;
+        for (size_t u = 0; u < nb; ++u) {
+            const float a = half_at(hd + u * 4), b = half_at(hd + u * 4 + 2);
+            uint32_t hb; memcpy(&hb, qh + u * 4, 4);
+            for (int l = 0; l < 16; ++l) {
+                const uint8_t by = qs[u * 16 + l];
+                const int n0 = (by & 0xF) | (((hb >> l) & 1u) << 4);
+                const int n1 = (by >> 4) | (((hb >> (l + 16)) & 1u) << 4);
+                out[u * 32 + l] = a * (float) n0 + b;
+                out[u * 32 + l + 16] = a * (float) n1 + b;
+            }
+        }
+    } else {
+        throw std::runtime_error("engine: decode_engine_row unsupported format");
+    }
+}
+
 }  // namespace qw
