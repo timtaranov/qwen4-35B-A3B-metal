@@ -51,12 +51,10 @@ void usage(const char * prog, const std::string & default_model) {
            "  --port N         port to listen on, 0 = any free port (default: 8080)\n"
            "  --ctx N          maximum context length in tokens (default: engine default)\n"
            "  --batch N        prompt-processing batch size (default: engine default)\n"
-           "  --low-mem        do not keep 8-bit copies of the experts for prompt processing (32 GB less\n"
-           "                   memory; they are then made per layer, for prompts of 385 tokens and more)\n"
-           "  --precise        process prompts with the experts' 16-bit weights instead of 8-bit copies:\n"
-           "                   output as in v0.3.0, prompts about 1.6x slower, no extra memory\n"
-           "  --gen8           generate from 8-bit copies of the 16-bit layer matrices (excluding the output\n"
-           "                   head): faster with Q8_K_XL (~1.1 GB more memory, not exact); no use with Q4_K_M\n"
+           "  --precise        exact weights everywhere: FP16 prompt processing (no INT8) and original GGUF\n"
+           "                   decode weights (turns off default 8-bit decode of 16-bit matrices and --fast)\n"
+           "  --fast           fastest decode: generate from 4-bit copies of dense non-expert matrices and\n"
+           "                   output head (keeps original expert weights and prefill precision; not exact)\n"
            "  --draft N        tokens drafted per generation pass by the draft (MTP) block, 0-3\n"
            "                   (default 3; a copy of earlier context can extend a pass to 11 tokens for any\n"
            "                   N > 0; 0 turns drafting off.  Drafts are verified: the output is the same)\n"
@@ -135,12 +133,12 @@ int main(int argc, char ** argv) {
             int_value(eopt.max_ctx, 1);
         } else if (arg == "--batch" || arg == "-b") {
             int_value(eopt.batch, 1);
-        } else if (arg == "--low-mem") {
-            eopt.low_mem = true;
-        } else if (arg == "--gen8") {
-            eopt.gen8 = true;
+        } else if (arg == "--fast") {
+            eopt.fast = true;
+            eopt.precise = false;
         } else if (arg == "--precise") {
             eopt.precise = true;
+            eopt.fast = false;
         } else if (arg == "--keep-wired") {
             int_value(eopt.keep_wired_s, 0);
         } else if (arg == "--keep-warm") {
