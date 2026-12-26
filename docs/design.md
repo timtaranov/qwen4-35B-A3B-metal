@@ -42,7 +42,7 @@ Process footprint after a 2.3K-token request:
 - The weights are read in the bit width they are stored in (2–3 bit formats as 4-bit), so
   lower-bit files use less memory and generate faster.
 - Memory grows with use: about 27 KB per token of context, prompt-cache snapshots of about 65 MB
-  each, and up to 6 GB for earlier conversations (2 GB on Macs with less than 96 GB).
+  each, and up to 24 GB for [other conversations](#several-conversations) on a 128 GB Mac.
 - The n-gram table in the second shard (11–22 GB) is memory-mapped and not counted above: a
   token reads a few rows of it. When it fits next to the weights with 16 GB to spare, the server
   asks the system at start-up to read all of it into the file cache, so that generation does
@@ -62,7 +62,8 @@ Process footprint after a 2.3K-token request:
 
 Endpoints: `/v1/chat/completions` (streaming, tools, `reasoning_content`), `/v1/completions`,
 `/v1/models`, `/health`, `/tokenize`, `/detokenize`, `/apply-template`. Responses carry a
-llama.cpp-style `timings` object. One request runs at a time; others queue.
+llama.cpp-style `timings` object. Requests take turns
+([details](#several-conversations)).
 
 The server listens on localhost only by default. `--api-key` adds a bearer-token check, but it
 is a plain HTTP server meant for local use: put it behind a proxy before exposing it to a network.
@@ -162,13 +163,10 @@ usual OpenAI form:
 - **Prompt cache.** The engine holds one conversation and reuses the longest matching prefix. The
   delta-net state cannot be rewound, so reuse works from snapshots (about 65 MB each): one at each
   prompt end, one 8 tokens before it (the chat template rewrites the last tokens of a prompt on
-  the next turn), and one about every 4K tokens of a long prompt, at most 32 (with less than
-  96 GB of memory every 8K, at most 16).
-- **Up to eight earlier conversations are set aside.** When a request keeps less than half of the current
-  conversation, such as a client's request for a title or another chat with the same system prompt, a
-  conversation of 512 to 131,072 tokens is copied to ordinary memory with its snapshots. It is copied back when a
-  later request shares more with it than with the current one. The oldest are dropped above 6 GB in
-  total (2 GB on Macs with less than 96 GB).
+  the next turn), and one about every 4K tokens of a long prompt, at most 32 (24 on Macs with
+  64 GB; below that every 8K, at most 16).
+- **Conversations set aside** are copied to ordinary memory with up to three snapshots plus those at shared
+  beginnings, and copied back when a later request shares more with them than with the current one.
 - **The image encoder** (`--mmproj`, `src/vision.mm`) has width 1,152, 16-pixel patches, learned
   position embeddings resized to the image, 2-D rotary positions, a 2 × 2 patch merge and a
   two-layer projector to the model width. It runs in one GPU command buffer per image with FP16
@@ -270,16 +268,45 @@ model, keep their own precision, and prompts of more than 64 new tokens are proc
 - **To turn it off** start the server with `--precise`. That also keeps 16-bit matrices in 16 bits
   during generation.
 
+## Several conversations
+
+The engine holds one active conversation. Requests wait in a first-come, first-served queue; one whose client goes away leaves it.
+
+- **Taking turns.** When another request is waiting, an answer that has run for at least 512 tokens and 6 seconds
+  in its turn saves a checkpoint with its next-token logits, goes to the back of the queue and later resumes from
+  it without evaluating anything again. Prompt processing is not interrupted, so a long new prompt still holds the others up.
+  Reported generation speed leaves out the time spent waiting.
+- **Conversations set aside.** When a request does not continue the active conversation, that one is kept: at most eight,
+  within a memory limit of 24 GB on Macs with 128 GB of memory, 12 GB with 96 GB, 6 GB with 64 GB and 2 GB below that. One takes 0.6–0.7 GB at 12K tokens and 1.9 GB at 63K; below 512 tokens it is not kept. Over the limit, conversations whose last answer
+  ended normally go first, then the least recently used. One that is larger than the limit by itself is not kept.
+- **Expiry.** A conversation set aside is dropped after 5 minutes without use. `QW_STASH_TTL_S` sets that for
+  conversations whose last answer ended in a tool call or at the token limit, `QW_STASH_STOP_TTL_S` for those that
+  ended normally; 0 turns it off. The active conversation does not expire.
+- **Shared beginnings.** A request that branches off a cached conversation gets a copy of the shared part, and the original stays
+  as it is. When a new prompt shares at least 512 tokens with a cached conversation beyond the last checkpoint, a
+  checkpoint is made where they part, so the requests after it can start there.
+
+Measured on 2026-12-26 with UD-Q4_K_M:
+
+| | Result |
+|---|---|
+| 2,200-token answer with three short requests during it | same text as alone; 155 instead of 159 tok/s |
+| Those short requests, from sending to complete answer | 4–5 s |
+| Four subagents at once with 12K tokens in common, first turn | 12,554, 4,371, 470 and 506 tokens evaluated |
+| Their second turn | 48–294 tokens evaluated, 0.1–0.2 s each |
+| Return to a 60K-token conversation after an unrelated request | 0.1–0.2 s (13 s to evaluate it) |
+| Memory with four 60K-token conversations | 29 GB at start, 39 GB with all four, 33 GB after 5 minutes without requests |
+
 ## Limitations in detail
 
-- One model architecture, one request at a time. Text and images only: video and audio parts
+- One model architecture; requests take turns instead of running in parallel. Text and images only: video and audio parts
   return 400.
 - Images must be sent inline (base64); remote URLs are refused. EXIF rotation is not applied.
   Large settings of `--image-max-tokens` are slow to encode (5 s for 4,000 tokens).
 - No grammar-constrained output; `tool_choice: "required"` behaves like `"auto"`.
 - The engine holds one conversation, plus up to eight set aside. The recurrent layers of this model
   cannot be rewound, so an edit deep inside a long conversation re-processes from the nearest
-  earlier snapshot (one about every 4K tokens, or 8K with less than 96 GB of memory).
+  earlier snapshot (one about every 4K tokens, or 8K with less than 64 GB of memory; fewer after it was set aside).
 - **Output is close to llama.cpp's but not the same text.** Each layer picks 8 of 256 experts per
   token, and many of those choices are near-ties that rounding differences flip. With the
   choices forced to llama.cpp's, logits agree to 0.4–2% (16-bit experts); left free they differ
