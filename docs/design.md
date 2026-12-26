@@ -295,7 +295,8 @@ Measured on 2026-12-26 with UD-Q4_K_M:
 | Four subagents at once with 12K tokens in common, first turn | 12,554, 4,371, 470 and 506 tokens evaluated |
 | Their second turn | 48–294 tokens evaluated, 0.1–0.2 s each |
 | Return to a 60K-token conversation after an unrelated request | 0.1–0.2 s (13 s to evaluate it) |
-@MEM@
+| Memory with four 60K-token conversations | 29 GB at start, 39 GB with all four, 33 GB after 5 minutes without requests |
+
 ## Limitations in detail
 
 - One model architecture; requests take turns instead of running in parallel. Text and images only: video and audio parts
