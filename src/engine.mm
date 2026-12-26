@@ -180,7 +180,7 @@ private:
     void build_library();
     void load_weights(const GGUF & g);
     void alloc_state();
-    id<MTLBuffer> new_buf(size_t bytes, bool touch = false);
+    id<MTLBuffer> new_buf(size_t bytes, bool touch = false) __attribute__((ns_returns_retained));
     id<MTLComputePipelineState> pipe(const char * name, int fcB = -1, int fcMode = 0, int fcFmt = 0);
     Mat load_mat(const std::vector<const GGTensor *> & ts, uint32_t K);
     Mat load_up_interleaved(const GGTensor * t, uint32_t K);
@@ -1394,87 +1394,99 @@ void EngineImpl::load_active_from_slot(int s) {
 }
 
 void EngineImpl::alloc_slot_buffers(int s) {
-    Slot & sl = batchSlots[s];
-    if (sl.allocated) return;
-    sl.bS = new_buf((size_t) nGdn * GV * hp.DS * 4, true);
-    sl.bHist = new_buf((size_t) nGdn * HSLOTS * GC * 4, true);
-    sl.bPleHist = new_buf((size_t) PSLOTS * W * 4, true);
-    memset(sl.bS.contents, 0, sl.bS.length);
-    memset(sl.bHist.contents, 0, sl.bHist.length);
-    memset(sl.bPleHist.contents, 0, sl.bPleHist.length);
-    sl.kvCap = 0;
-    sl.kvK.assign(nAttn, nil); sl.kvV.assign(nAttn, nil); sl.kvI.assign(nAttn, nil); sl.kvP.assign(nAttn, nil);
-    sl.hTail.assign((size_t) BMAX * W, 0.0f);
-    sl.allocated = true;
-    rset_commit();
+    @autoreleasepool {
+        Slot & sl = batchSlots[s];
+        if (sl.allocated) return;
+        sl.bS = new_buf((size_t) nGdn * GV * hp.DS * 4, true);
+        sl.bHist = new_buf((size_t) nGdn * HSLOTS * GC * 4, true);
+        sl.bPleHist = new_buf((size_t) PSLOTS * W * 4, true);
+        memset(sl.bS.contents, 0, sl.bS.length);
+        memset(sl.bHist.contents, 0, sl.bHist.length);
+        memset(sl.bPleHist.contents, 0, sl.bPleHist.length);
+        sl.kvCap = 0;
+        sl.kvK.assign(nAttn, nil); sl.kvV.assign(nAttn, nil); sl.kvI.assign(nAttn, nil); sl.kvP.assign(nAttn, nil);
+        sl.hTail.assign((size_t) BMAX * W, 0.0f);
+        sl.allocated = true;
+        rset_commit();
+    }
 }
 
 void EngineImpl::free_slot_buffers(int s) {
-    if (s <= 0 || s >= maxBatchSlots) return;
-    if (activeSlot == s) select_slot(0);
-    Slot & sl = batchSlots[s];
-    if (!sl.allocated) return;
-    flush(true);
-    if (sl.bS) { drop_buf(sl.bS); sl.bS = nil; }
-    if (sl.bHist) { drop_buf(sl.bHist); sl.bHist = nil; }
-    if (sl.bPleHist) { drop_buf(sl.bPleHist); sl.bPleHist = nil; }
-    for (int v = 0; v < (int) sl.kvK.size(); ++v) {
-        if (sl.kvK[v]) drop_buf(sl.kvK[v]);
-        if (sl.kvV[v]) drop_buf(sl.kvV[v]);
-        if (sl.kvI[v]) drop_buf(sl.kvI[v]);
-        if (sl.kvP[v]) drop_buf(sl.kvP[v]);
+    @autoreleasepool {
+        if (s <= 0 || s >= maxBatchSlots) return;
+        if (activeSlot == s) select_slot(0);
+        Slot & sl = batchSlots[s];
+        if (!sl.allocated) return;
+        flush(true);
+        if (sl.bS) { drop_buf(sl.bS); sl.bS = nil; }
+        if (sl.bHist) { drop_buf(sl.bHist); sl.bHist = nil; }
+        if (sl.bPleHist) { drop_buf(sl.bPleHist); sl.bPleHist = nil; }
+        for (int v = 0; v < (int) sl.kvK.size(); ++v) {
+            if (sl.kvK[v]) drop_buf(sl.kvK[v]);
+            if (sl.kvV[v]) drop_buf(sl.kvV[v]);
+            if (sl.kvI[v]) drop_buf(sl.kvI[v]);
+            if (sl.kvP[v]) drop_buf(sl.kvP[v]);
+        }
+        sl.kvK.clear(); sl.kvV.clear(); sl.kvI.clear(); sl.kvP.clear();
+        sl.kvCap = 0;
+        sl.seq.clear(); sl.spos.clear(); sl.ckpts.clear(); sl.ngLast.clear(); sl.hTail.clear();
+        sl.ngIndexed = 0; sl.gdnPos = 0; sl.mtpPos = 0; sl.passPos = 0; sl.passN = 0; sl.curRow = 0;
+        sl.inUse = false; sl.finishedStop = false; sl.lastUsed = 0.0; sl.allocated = false;
+        rset_commit();
     }
-    sl.kvK.clear(); sl.kvV.clear(); sl.kvI.clear(); sl.kvP.clear();
-    sl.kvCap = 0;
-    sl.seq.clear(); sl.spos.clear(); sl.ckpts.clear(); sl.ngLast.clear(); sl.hTail.clear();
-    sl.ngIndexed = 0; sl.gdnPos = 0; sl.mtpPos = 0; sl.passPos = 0; sl.passN = 0; sl.curRow = 0;
-    sl.inUse = false; sl.finishedStop = false; sl.lastUsed = 0.0; sl.allocated = false;
-    rset_commit();
 }
 
 void EngineImpl::select_slot(int slot) {
     if (slot < 0 || slot >= maxBatchSlots || slot == activeSlot) return;
-    flush(true);
-    save_active_to_slot(activeSlot);
-    if (!batchSlots[slot].allocated) alloc_slot_buffers(slot);
-    load_active_from_slot(slot);
-    activeSlot = slot;
+    @autoreleasepool {
+        flush(true);
+        save_active_to_slot(activeSlot);
+        if (!batchSlots[slot].allocated) alloc_slot_buffers(slot);
+        load_active_from_slot(slot);
+        activeSlot = slot;
+    }
 }
 
 void EngineImpl::settle_slot(int slot) {
-    select_slot(slot);
-    settle();
+    @autoreleasepool {
+        select_slot(slot);
+        settle();
+    }
 }
 
 void EngineImpl::release_slot(int slot, bool finished_stop) {
     if (slot < 0 || slot >= maxBatchSlots) return;
-    select_slot(slot);
-    settle();
-    // On finish=stop, immediately trim redundant intermediate DeltaNet checkpoints (~65 MB each)
-    // while keeping pinned prefix boundaries, latest promptEnd, one pre-tail checkpoint, and latest.
-    if (finished_stop && ckpts.size() > 3) {
-        int lastIdx = (int) ckpts.size() - 1;
-        int lastPromptEndIdx = -1, prevIdx = -1;
-        for (int i = 0; i < (int) ckpts.size(); ++i) {
-            if (ckpts[i].promptEnd) lastPromptEndIdx = i;
-        }
-        const int tailRef = lastPromptEndIdx >= 0 ? lastPromptEndIdx : lastIdx;
-        if (tailRef > 0) prevIdx = tailRef - 1;
-        std::vector<Checkpoint> kept;
-        for (int i = 0; i < (int) ckpts.size(); ++i) {
-            if (i == lastIdx || i == lastPromptEndIdx || i == prevIdx || ckpts[i].pinned) {
-                kept.push_back(std::move(ckpts[i]));
+    @autoreleasepool {
+        select_slot(slot);
+        settle();
+        // On finish=stop, immediately trim redundant intermediate DeltaNet checkpoints (~65 MB each)
+        // while keeping pinned prefix boundaries, latest promptEnd, one pre-tail checkpoint, and latest.
+        if (finished_stop && ckpts.size() > 3) {
+            int lastIdx = (int) ckpts.size() - 1;
+            int lastPromptEndIdx = -1, prevIdx = -1;
+            for (int i = 0; i < (int) ckpts.size(); ++i) {
+                if (ckpts[i].promptEnd) lastPromptEndIdx = i;
             }
+            const int tailRef = lastPromptEndIdx >= 0 ? lastPromptEndIdx : lastIdx;
+            if (tailRef > 0) prevIdx = tailRef - 1;
+            std::vector<Checkpoint> kept;
+            for (int i = 0; i < (int) ckpts.size(); ++i) {
+                if (i == lastIdx || i == lastPromptEndIdx || i == prevIdx || ckpts[i].pinned) {
+                    kept.push_back(std::move(ckpts[i]));
+                }
+            }
+            ckpts.swap(kept);
         }
-        ckpts.swap(kept);
+        activeFinishedStop = finished_stop;
+        batchSlots[slot].inUse = false;
+        batchSlots[slot].finishedStop = finished_stop;
+        batchSlots[slot].lastUsed = now_s();
     }
-    activeFinishedStop = finished_stop;
-    batchSlots[slot].inUse = false;
-    batchSlots[slot].finishedStop = finished_stop;
-    batchSlots[slot].lastUsed = now_s();
 }
 
 int EngineImpl::acquire_slot(const std::vector<int32_t> & tokens) {
+    int result = 0;
+    @autoreleasepool {
     expire_stash();
     auto eval_usable = [&](const std::vector<int32_t> & sq, const std::vector<Checkpoint> & cks, bool & beyond, bool & exact) -> size_t {
         beyond = false; exact = false;
@@ -1522,42 +1534,44 @@ int EngineImpl::acquire_slot(const std::vector<int32_t> & tokens) {
         batchSlots[bestMatch].inUse = true;
         batchSlots[bestMatch].lastUsed = now_s();
         select_slot(bestMatch);
-        return bestMatch;
-    }
-
-    // 2. Pick an idle empty allocated slot, or an unallocated slot
-    int emptyAlloc = -1, unalloc = -1;
-    for (int s = 0; s < maxBatchSlots; ++s) {
-        if (batchSlots[s].inUse) continue;
-        const bool isAct = (s == activeSlot);
-        if (!isAct && !batchSlots[s].allocated) { if (unalloc < 0) unalloc = s; continue; }
-        const auto & sq = isAct ? seq : batchSlots[s].seq;
-        if (sq.empty() && emptyAlloc < 0) emptyAlloc = s;
-    }
-    int picked = emptyAlloc >= 0 ? emptyAlloc : unalloc;
-
-    // 3. Otherwise evict an idle cached slot to CPU stashes (finish=stop first, then oldest LRU)
-    if (picked < 0) {
-        double oldestStop = 1e30, oldestAny = 1e30;
-        int vStop = -1, vAny = -1;
+        result = bestMatch;
+    } else {
+        // 2. Pick an idle empty allocated slot, or an unallocated slot
+        int emptyAlloc = -1, unalloc = -1;
         for (int s = 0; s < maxBatchSlots; ++s) {
             if (batchSlots[s].inUse) continue;
-            const bool fin = (s == activeSlot) ? activeFinishedStop : batchSlots[s].finishedStop;
-            const double ts = batchSlots[s].lastUsed;
-            if (fin && ts < oldestStop) { oldestStop = ts; vStop = s; }
-            if (ts < oldestAny) { oldestAny = ts; vAny = s; }
+            const bool isAct = (s == activeSlot);
+            if (!isAct && !batchSlots[s].allocated) { if (unalloc < 0) unalloc = s; continue; }
+            const auto & sq = isAct ? seq : batchSlots[s].seq;
+            if (sq.empty() && emptyAlloc < 0) emptyAlloc = s;
         }
-        picked = vStop >= 0 ? vStop : vAny;
-        if (picked < 0) throw std::runtime_error("engine: no free batch slot available");
-        select_slot(picked);
-        stash_active();
-        reset_active();
-    }
+        int picked = emptyAlloc >= 0 ? emptyAlloc : unalloc;
 
-    batchSlots[picked].inUse = true;
-    batchSlots[picked].lastUsed = now_s();
-    select_slot(picked);
-    return picked;
+        // 3. Otherwise evict an idle cached slot to CPU stashes (finish=stop first, then oldest LRU)
+        if (picked < 0) {
+            double oldestStop = 1e30, oldestAny = 1e30;
+            int vStop = -1, vAny = -1;
+            for (int s = 0; s < maxBatchSlots; ++s) {
+                if (batchSlots[s].inUse) continue;
+                const bool fin = (s == activeSlot) ? activeFinishedStop : batchSlots[s].finishedStop;
+                const double ts = batchSlots[s].lastUsed;
+                if (fin && ts < oldestStop) { oldestStop = ts; vStop = s; }
+                if (ts < oldestAny) { oldestAny = ts; vAny = s; }
+            }
+            picked = vStop >= 0 ? vStop : vAny;
+            if (picked < 0) throw std::runtime_error("engine: no free batch slot available");
+            select_slot(picked);
+            stash_active();
+            reset_active();
+        }
+
+        batchSlots[picked].inUse = true;
+        batchSlots[picked].lastUsed = now_s();
+        select_slot(picked);
+        result = picked;
+    }
+    }
+    return result;
 }
 
 void EngineImpl::reset_active() {
@@ -1579,13 +1593,15 @@ void EngineImpl::reset_active() {
 }
 
 void EngineImpl::reset() {
-    select_slot(0);
-    for (int s = 1; s < maxBatchSlots; ++s) free_slot_buffers(s);
-    batchSlots[0].inUse = false;
-    batchSlots[0].finishedStop = false;
-    batchSlots[0].lastUsed = 0.0;
-    reset_active();
-    stashes.clear();
+    @autoreleasepool {
+        select_slot(0);
+        for (int s = 1; s < maxBatchSlots; ++s) free_slot_buffers(s);
+        batchSlots[0].inUse = false;
+        batchSlots[0].finishedStop = false;
+        batchSlots[0].lastUsed = 0.0;
+        reset_active();
+        stashes.clear();
+    }
 }
 
 int EngineImpl::slot_ctx_used(int slot) const {
@@ -1596,6 +1612,7 @@ int EngineImpl::slot_ctx_used(int slot) const {
 
 EngineMemoryStats EngineImpl::memory_stats() const {
     EngineMemoryStats st;
+    @autoreleasepool {
     st.gpu_bytes = (size_t) [dev currentAllocatedSize];
     st.total_ram_bytes = (size_t) [NSProcessInfo processInfo].physicalMemory;
     {
@@ -1645,10 +1662,12 @@ EngineMemoryStats EngineImpl::memory_stats() const {
     st.stash_count = (int) stashes.size();
     for (const SavedSession & e : stashes) st.stash_bytes += e.bytes;
     st.working_bytes = st.gpu_bytes > (st.model_bytes + st.kv_bytes) ? (st.gpu_bytes - st.model_bytes - st.kv_bytes) : 0;
+    }
     return st;
 }
 
 void EngineImpl::expire_stash() {
+    @autoreleasepool {
     const double now = now_s();
     for (size_t i = 0; i < stashes.size();) {
         const double ttl = stashes[i].finishedStop ? stashStopTtlS : stashTtlS;
@@ -1710,6 +1729,7 @@ void EngineImpl::expire_stash() {
                                      s, nTok, age, fin ? "finish=stop" : "ttl");
             free_slot_buffers(s);
         }
+    }
     }
 }
 
