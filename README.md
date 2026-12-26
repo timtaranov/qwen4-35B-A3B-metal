@@ -24,7 +24,8 @@ value is the default and the upper one is with `--fast`, which is less exact. Th
   systems do not have.
 - Xcode command-line tools (`clang++`, `make`) and `python3`.
 - Memory: 26–40 GB depending on the model file, plus the context and prompt caches: 36–50 GB after
-  requests of up to 100K tokens ([by file](docs/design.md#model-files-and-memory)).
+  requests of up to 100K tokens ([by file](docs/design.md#model-files-and-memory)), and
+  [other cached conversations](#several-chats-and-subagents).
 - A GGUF of Qwen4-35B-A3B (GGUF architecture `qwen4exp`), both shards in the same folder.
 
 ## Quick start
@@ -153,10 +154,25 @@ With `--fast`, the same requests:
   tokens (16 tokens: 0.06 s, 141 tokens: 0.09 s). Sending the same prompt again takes a
   millisecond.
 
+## Several chats and subagents
+
+The model answers one request at a time, but clients can send several at once:
+
+- **Requests take turns.** They run first come, first served. A long answer pauses for waiting requests after
+  at least 512 tokens and 6 seconds, then continues where it stopped, so a short request waits seconds,
+  not minutes. Processing a prompt is not paused.
+- **Up to eight other conversations stay cached,** so switching between them re-processes only what is new:
+  returning to a 60K-token conversation takes 0.1–0.2 s.
+- **Subagents share a common beginning,** such as the same system prompt and files, instead of each
+  processing it again.
+- **Memory is bounded.** On a 128 GB Mac the cached conversations take up to 24 GB on top of the figures above
+  (12 GB with 96 GB, 6 GB with 64 GB, 2 GB below that). Each is dropped after 5 minutes without use; the current one is kept.
+
+[docs/design.md](docs/design.md#several-conversations) has the measurements and the details.
+
 ## Limitations
 
-- One model architecture, one request at a time. The current conversation is cached, plus up to
-  eight earlier ones.
+- One model architecture. Requests share one engine and take turns; they do not run in parallel.
 - Text and images only; images must be sent inline (base64).
 - No grammar-constrained output; `tool_choice: "required"` behaves like `"auto"`.
 - An edit inside a long conversation re-processes from the nearest earlier snapshot.

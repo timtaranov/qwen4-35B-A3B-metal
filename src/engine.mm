@@ -272,7 +272,7 @@ private:
     struct SavedSession {
         int nTok = 0;
         size_t bytes = 0;
-        bool finishedStop = false;   // true when session ended with finish=stop (evict first, shorter TTL)
+        bool finishedStop = false;   // true when session ended with finish=stop (evict first, own TTL)
         double lastUsed = 0.0;       // monotonic timestamp when stashed / last touched
         std::vector<int32_t> seq;
         std::vector<RPos> spos;
@@ -283,8 +283,8 @@ private:
     std::vector<SavedSession> stashes;
     size_t stashMaxSlots = 8;
     size_t stashMaxBytes = 2ull << 30;
-    double stashTtlS = 300.0;        // idle TTL for unfinished / tool_calls stashed sessions (5 min)
-    double stashStopTtlS = 60.0;     // shorter idle TTL for completed finish=stop stashed sessions (1 min)
+    double stashTtlS = 300.0;        // idle TTL for unfinished / tool_calls stashed sessions (5 min; 0 = none)
+    double stashStopTtlS = 300.0;    // the same for completed (finish=stop) ones: also a chat waiting for its user
     bool activeFinishedStop = false; // set by mark_finish() at end of request
     void reset_active();
     bool stash_insert(SavedSession && s);
