@@ -14,6 +14,8 @@ struct EngineOptions {
     int max_ctx = 262144;      // hard limit on context length (tokens)
     int batch = 4096;          // prompt-processing batch size (tokens per GPU pass)
     int draft = 3;             // generation: tokens drafted by the model's MTP head per pass (0..3)
+    int parallel = 0;          // requests answered together, 1..kMaxParallel (0 = by the memory of the Mac)
+    static constexpr int kMaxParallel = 12;
     std::string mtp_model;     // optional GGUF holding the draft (MTP) block, for models that have none or to replace theirs
     std::string engram;        // optional GGUF holding the n-gram embedding table (per_layer_token_embd), used instead
                                // of the one that comes with the model (its second file)

@@ -294,7 +294,7 @@ private:
     size_t stashMaxSlots = 8;
     size_t stashMaxBytes = 2ull << 30;
     double stashTtlS = 300.0;        // idle TTL for unfinished / tool_calls stashed sessions (5 min; 0 = none)
-    double stashStopTtlS = 60.0;     // idle TTL for completed (finish=stop) sessions & idle GPU slots (60s; 0 = none)
+    double stashStopTtlS = 120.0;    // the same for completed (finish=stop) ones, so finished subagents go sooner (2 min; 0 = none)
     bool activeFinishedStop = false; // set by mark_finish() at end of request
     // Context 3-gram index with multi-position recency ring for zero-draft-cost verbatim coding bursts
     struct NgSlot { int pos[8]; int n = 0; };
@@ -737,7 +737,7 @@ void EngineImpl::build_library() {
         @"D": @(hp.D), @"HC": @(hp.HC), @"LR": @(hp.LR), @"NH": @(hp.NH), @"NKV": @(hp.NKV), @"DH": @(hp.DH), @"GKH": @(hp.GKH),
         @"GVH": @(hp.GVH), @"DS": @(hp.DS), @"NCONV": @(hp.NCONV), @"NE": @(hp.NE), @"NU": @(hp.NU), @"FE": @(hp.FE),
         @"IH": @(hp.IH), @"ID": @(hp.ID), @"KP": @(hp.KP), @"TOPP": @(hp.TOPP), @"PLEK": @(hp.pleKern), @"PLED": @(hp.pleGram),
-        @"GCOL": @(gcol), @"MVR": @(mvr), @"MV_HALF": @(getenv("QW_MV_HALF") ? atoi(getenv("QW_MV_HALF")) : (!opt.precise ? 1 : 0)),
+        @"GCOL": @(gcol), @"MVR": @(mvr), @"MV_HALF": @(getenv("QW_MV_HALF") ? atoi(getenv("QW_MV_HALF")) : (opt.fast ? 1 : 0)),
     };
     NSError * err = nil;
     lib = [dev newLibraryWithSource:src options:o error:&err];
@@ -904,7 +904,8 @@ void EngineImpl::load_weights(const GGUF & g) {
     else if (physMem >= (96ull << 30)) { ckptStride = 4096; ckptMax = 8; stashMaxBytes = 12ull << 30; maxBatchSlots = 8; }
     else if (physMem >= (64ull << 30)) { ckptStride = 8192; ckptMax = 8; stashMaxBytes = 6ull << 30; maxBatchSlots = 6; }
     else { ckptStride = 8192; ckptMax = 6; maxBatchSlots = 4; }
-    if (getenv("QW_MAX_SLOTS")) maxBatchSlots = std::clamp(atoi(getenv("QW_MAX_SLOTS")), 1, BMAX);
+    static_assert(EngineOptions::kMaxParallel <= BMAX, "a batched pass holds one token per slot");
+    if (opt.parallel > 0) maxBatchSlots = std::min(opt.parallel, EngineOptions::kMaxParallel);
     if (getenv("QW_STASH_TTL_S")) stashTtlS = std::max(0.0, atof(getenv("QW_STASH_TTL_S")));
     if (getenv("QW_STASH_STOP_TTL_S")) stashStopTtlS = std::max(0.0, atof(getenv("QW_STASH_STOP_TTL_S")));
     // Persistent 8-bit copies of the experts take 30 GiB on top of the weights: keep them when that still leaves

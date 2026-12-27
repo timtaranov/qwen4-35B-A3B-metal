@@ -5,14 +5,15 @@ on Apple silicon, with an OpenAI-compatible API and image input.
 It is written from scratch for this one model and for Metal: it does not link llama.cpp or ggml.
 
 On the machine it was built on (M5 Max, 128 GB) it processes prompts at 5,090–5,940 tokens per
-second and generates at 123–205 tokens per second, depending on the model file and context length;
-speeds above 188 need the less exact `--fast`. On the same files llama.cpp does 1,630–2,020 and 77–120 with
-its own drafting on, 59–97 without.
+second and generates at 123–205 tokens per second for one request, depending on the model file and context length;
+speeds above 188 need the less exact `--fast`. Eight requests at once reach up to 361 in total. On the same files
+llama.cpp does 1,630–2,020, and 77–120 for one request with its own drafting on (59–97 without) or up to 324 in total for eight.
 
-![Speed on an M5 Max by model file, with llama.cpp below. UD-Q8_K_XL: prompt processing 5,090–5,760 tok/s (1,680–1,890), generation 123–189 (77–90). UD-Q4_K_M: 5,120–5,890 (1,630–1,890), 134–197 (93–118). UD-IQ2_M: 5,260–5,940 (1,730–2,020), 152–205 (102–120). The upper generation values are with --fast.](docs/speed.png)
+![Speed on an M5 Max by model file, with llama.cpp below. UD-Q8_K_XL: prompt processing 5,090–5,760 tok/s (1,680–1,890), generation 123–325 (77–216). UD-Q4_K_M: 5,120–5,890 (1,630–1,890), 134–356 (93–324). UD-IQ2_M: 5,260–5,940 (1,730–2,020), 152–361 (102–320). Generation runs from one request to the total of eight at once.](docs/speed.png)
 
-*Ranges over 2.3K–100K tokens of context, all with drafting on. For generation, the lower
-value is the default and the upper one is with `--fast`, which is less exact. The full tables are under [Speed](#speed).*
+*Generation: the lower value is one request, the slowest over 2.3K–100K tokens of context, with drafting on. The upper one is
+eight requests at once with 2K-token prompts, all answers added up: here with `--fast`, which is less exact, and for llama.cpp with
+drafting off, which is faster there. The full tables are under [Speed](#speed) and [Batched decode](#batched-decode-and-subagents).*
 
 > **Experimental.** It runs one model architecture only, and has only ever been run on one
 > machine, an M5 Max. Other Apple silicon Macs should work but are untested, and the kernels are
@@ -25,7 +26,7 @@ value is the default and the upper one is with `--fast`, which is less exact. Th
 - Xcode command-line tools (`clang++`, `make`) and `python3`.
 - Memory: 26–40 GB depending on the model file, plus the context and prompt caches: 36–50 GB after
   requests of up to 100K tokens ([by file](docs/design.md#model-files-and-memory)), and
-  [other cached conversations](#several-chats-and-subagents).
+  [other cached conversations](#batched-decode-and-subagents).
 - A GGUF of Qwen4-35B-A3B (GGUF architecture `qwen4exp`), both shards in the same folder.
 
 ## Quick start
@@ -88,9 +89,10 @@ the n-gram table (`--engram`) and the draft block (`--mtp-model`).
 | `--mmproj PATH` | none | Image encoder of the model: accept images in chat requests |
 | `--image-max-tokens N` | 2116 | Scale larger images down to N tokens (4–4096); more tokens keep more detail |
 | `--image-min-tokens N` | 8 | Scale smaller images up to N tokens |
-| `--draft N` | 3 | Tokens the model's draft block may guess per generation pass (0–3). A copy of earlier context can extend a pass to 11 guesses for any N above 0. Guesses are verified, so the output is the same for any N; 0 turns drafting off |
+| `--draft N` | 3 | Tokens the model's draft block may guess per generation pass (0–3). A copy of earlier context can extend a pass to 11 guesses for any N above 0. Guesses are verified, so the output is the same for any N (with `--fast` it can differ slightly); 0 turns drafting off |
 | `--ctx N` | 262144 | Context limit in tokens |
 | `--batch N` | 4096 | Prompt-processing batch size |
+| `-np N`, `--parallel N` | auto | Requests answered at the same time, 1–12. `auto` is 8 on Macs with 96 GB of memory or more, 6 with 64 GB and 4 below that |
 | `--precise` | off | Exact weights everywhere: prompts are processed in 16 bits, about 20% slower, and 16-bit matrices stay 16-bit in generation. Turns `--fast` off |
 | `--fast` | off | Generate from [4-bit copies](docs/design.md#4-bit-generation---fast) of the output head and all large matrices except the experts: 11–25% faster without drafting, less exact. Prompt processing is unchanged. Turns `--precise` off |
 | `--host`, `--port` | 127.0.0.1, 8080 | Listen address |
@@ -154,32 +156,28 @@ With `--fast`, the same requests:
   tokens (16 tokens: 0.06 s, 141 tokens: 0.09 s). Sending the same prompt again takes a
   millisecond.
 
-## Several chats and subagents
+## Batched decode and subagents
 
-The model answers one request at a time, but clients can send several at once:
+Clients can send several requests at once, and the model generates up to eight answers together
+(six on Macs with 64 GB of memory, four below that; `-np N` changes it). Further requests wait in line.
 
-- **Requests take turns.** They run first come, first served. A long answer pauses for waiting requests after
-  at least 512 tokens and 6 seconds, then continues where it stopped, so a short request waits seconds,
-  not minutes. Processing a prompt is not paused.
-- **Up to eight other conversations stay cached,** so switching between them re-processes only what is new:
-  returning to a 60K-token conversation takes 0.1–0.2 s.
-- **Subagents share a common beginning,** such as the same system prompt and files, instead of each
-  processing it again.
-- **Memory is bounded.** On a 128 GB Mac the cached conversations take up to 24 GB on top of the figures above
-  (12 GB with 96 GB, 6 GB with 64 GB, 2 GB below that). Each is dropped after 5 minutes without use; the current one is kept.
+Generation speed with several requests at once, all answers added up (2K-token prompts, default settings,
+prompt processing not counted):
+
+| File | 4 requests | 8 requests |
+|---|---|---|
+| `UD-Q8_K_XL` | **235–239 tok/s** | **296–301 tok/s** |
+| `UD-Q4_K_M` | **257–292 tok/s** | **336–355 tok/s** |
+| `UD-IQ2_M` | **278–299 tok/s** | **331–362 tok/s** |
+
+- **The total goes up, each single answer slows down:** with `UD-Q4_K_M` to 51–74 tok/s each with four requests
+  and 30–45 with eight. A single request runs at full speed, with drafting.
+- **llama.cpp with eight slots** (`-np 8`) generates at 216, 295–324 and 319–320 tok/s in total on the three files. The whole
+  set of eight, prompts included, finishes 1.6–1.9x sooner here.
+- **Memory** grows with the number and length of the conversations: about 1.9 GB for one of 63K tokens.
+  A lower `-np` keeps fewer of them on the GPU.
 
 [docs/design.md](docs/design.md#several-conversations) has the measurements and the details.
-
-## Limitations
-
-- One model architecture. Requests share one engine and take turns; they do not run in parallel.
-- Text and images only; images must be sent inline (base64).
-- No grammar-constrained output; `tool_choice: "required"` behaves like `"auto"`.
-- An edit inside a long conversation re-processes from the nearest earlier snapshot.
-- Output is close to llama.cpp's but not the same text, and by default the large matrices are
-  multiplied in 8 bits, which is not exact (`--precise` keeps the file's own precision).
-
-[docs/design.md](docs/design.md#limitations-in-detail) has the details and the measurements.
 
 ## More
 
