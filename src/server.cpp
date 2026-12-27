@@ -163,101 +163,14 @@ struct LoadedImage {
     uint64_t h1 = 0, h2 = 0;         // hash of the image file
 };
 
-// Fair FIFO turnstile for the single-sequence engine with cooperative time-sliced yielding
-// and idle background stash expiration.
-struct EngineQueue {
-    std::mutex mu;
-    std::condition_variable cv;
-    std::deque<uint64_t> q;   // front() owns the engine
-    uint64_t next_id = 1;
-
-    uint64_t acquire(const std::function<bool()> & cancelled) {
-        std::unique_lock<std::mutex> lk(mu);
-        const uint64_t id = next_id++;
-        q.push_back(id);
-        while (q.front() != id) {
-            if (cancelled()) {
-                auto it = std::find(q.begin(), q.end(), id);
-                if (it != q.end()) q.erase(it);
-                cv.notify_all();
-                return 0;
-            }
-            cv.wait_for(lk, std::chrono::milliseconds(50));
-        }
-        if (cancelled()) {
-            q.pop_front();
-            cv.notify_all();
-            return 0;
-        }
-        return id;
-    }
-
-    bool has_waiters() {
-        std::lock_guard<std::mutex> lk(mu);
-        return q.size() > 1;
-    }
-
-    bool yield_turn(uint64_t id, const std::function<bool()> & cancelled) {
-        std::unique_lock<std::mutex> lk(mu);
-        if (q.size() <= 1) return true;
-        if (!q.empty() && q.front() == id) q.pop_front();
-        q.push_back(id);
-        cv.notify_all();
-        while (q.front() != id) {
-            if (cancelled()) {
-                auto it = std::find(q.begin(), q.end(), id);
-                if (it != q.end()) q.erase(it);
-                cv.notify_all();
-                return false;
-            }
-            cv.wait_for(lk, std::chrono::milliseconds(50));
-        }
-        if (cancelled()) {
-            q.pop_front();
-            cv.notify_all();
-            return false;
-        }
-        return true;
-    }
-
-    void release(uint64_t id) {
-        std::lock_guard<std::mutex> lk(mu);
-        if (!q.empty() && q.front() == id) {
-            q.pop_front();
-        } else {
-            auto it = std::find(q.begin(), q.end(), id);
-            if (it != q.end()) q.erase(it);
-        }
-        cv.notify_all();
-    }
-
-    uint64_t try_acquire_idle() {
-        std::lock_guard<std::mutex> lk(mu);
-        if (!q.empty()) return 0;
-        const uint64_t id = next_id++;
-        q.push_back(id);
-        return id;
-    }
-};
-
-struct EngineTurn {
-    EngineQueue & queue;
-    uint64_t id = 0;
-    EngineTurn(EngineQueue & q, const std::function<bool()> & cancelled) : queue(q), id(q.acquire(cancelled)) {}
-    ~EngineTurn() { if (id) queue.release(id); }
-    explicit operator bool() const { return id != 0; }
-    bool yield(const std::function<bool()> & cancelled) {
-        if (!queue.yield_turn(id, cancelled)) { id = 0; return false; }
-        return true;
-    }
-};
+struct BatchScheduler;
 
 struct Context {
     Engine & engine;
     Tokenizer & tok;
     ServerOptions opt;
     SamplerParams default_sampling;
-    EngineQueue engine_queue;        // fair FIFO access + cooperative time-sliced yielding
+    BatchScheduler * scheduler = nullptr;   // continuous-batching scheduler (works for 1..N slots)
     int n_vocab;
     int max_ctx;
     std::vector<int32_t> eog;        // tokens that end a generation: tokenizer.ggml.eos_token_id (<|im_end|>), <|endoftext|>
@@ -313,167 +226,615 @@ ojson logprob_entry(const Tokenizer & tok, int32_t id, float logprob) {
     return ojson{{"token", piece}, {"logprob", logprob}, {"bytes", std::move(bytes)}};
 }
 
-GenStats generate(Context & ctx, const GenParams & gp, const CancelFn & cancelled, const EmitFn & emit) {
-    GenStats st;
-    st.n_prompt = (int) gp.prompt.size();
-
-    // wait in FIFO line for the engine, giving up if the client goes away meanwhile
-    EngineTurn turn(ctx.engine_queue, cancelled);
-    if (!turn) {
-        st.cancelled = true;
-        return st;
-    }
-
-    Engine & engine = ctx.engine;
-    const bool prompt_ok = engine.set_prompt(gp.prompt, [&](int, int) { return !cancelled(); });
-    const EngineTimings tm = engine.timings();
-    st.prompt_ms = tm.prompt_ms;
-    st.n_prompt_eval = tm.prompt_tokens;
-    st.n_cached = tm.prompt_cached;
-    if (!prompt_ok) {
-        st.cancelled = true;
-        return st;
-    }
-
-    // Track full sequence (prompt + generated) so we can yield mid-generation and resume with 0 re-eval
-    std::vector<int32_t> cur_seq = gp.prompt;
-    constexpr int kSliceMinTokens = 512;
-    constexpr double kSliceMinMs = 6000.0;
-    int slice_tok = 0;
-    double gen_active_ms = 0.0;
-    auto slice_start = Clock::now();
-
-    Sampler sampler(gp.sampling, ctx.n_vocab);
-    ChatOutputParser parser(ctx.tok, gp.parse_tools, gp.thinking_open, gp.tool_kinds);
-    StopFilter stop(gp.stop);
+// ---------------------------------------------------------------------------------------------
+// Continuous-batching scheduler (active when engine.max_slots() > 1)
+//
+// Owns all calls to Engine on a single dedicated worker thread:
+//   - When 1 request is active: runs the exact single-stream path (MTP speculative decoding + n-gram bursts).
+//   - When >= 2 requests are active: runs step_batch() across all active GPU slots so dense, mixer,
+//     router, shared-expert, coalesced-MoE, and output-head weights are read once per step for the batch.
+//   - Computes shared-prefix split hints across simultaneously queued requests so even Turn 1 pins
+//     common system prompts once instead of prefilling them multiple times.
+// ---------------------------------------------------------------------------------------------
+struct EmitChunk {
     ChatDelta delta;
-    ojson logprobs = ojson::array();
-    std::vector<TokenProb> top;
-    std::string raw_pending;   // raw mode: bytes of an unfinished UTF-8 sequence
-    std::string filtered;
+    ojson logprobs;
+};
 
-    int limit = ctx.max_ctx - st.n_prompt;
-    if (gp.max_tokens >= 0) limit = std::min(limit, gp.max_tokens);
+struct BatchJob {
+    const GenParams & gp;
+    int limit = 0;
+    GenStats st;
 
-    // routes delta.content through the stop filter; true when a stop string was hit
-    auto apply_stop = [&]() {
-        if (!stop.active() || delta.content.empty()) return false;
-        filtered.clear();
-        bool hit = stop.push(delta.content, filtered);
-        delta.content.swap(filtered);
-        return hit;
-    };
-    auto send = [&]() {
-        if (delta.empty() && logprobs.empty()) return true;
-        bool ok = emit(delta, logprobs);
-        logprobs.clear();
-        return ok;
-    };
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<EmitChunk> out_q;
+    std::atomic<bool> cancel{false};
+    bool done = false;
+    std::exception_ptr error;
 
-    st.finish = "length";
+    // Engine-thread-only state
+    int slot = -1;
+    int32_t next_tok = -1;
     bool stop_hit = false;
-    while (st.n_gen < limit) {
-        const float * logits = engine.logits();
-        const int32_t id = sampler.sample(logits);
-        if (ctx.is_eog(id)) {
-            st.finish = "stop";
-            break;
-        }
-        delta.clear();
-        bool more = true;
-        if (gp.chat) {
-            more = parser.feed(id, delta);
-        } else {
-            const std::string & piece = ctx.tok.piece(id);
-            raw_pending += piece;
-            size_t n = utf8_complete_len(raw_pending);
-            delta.content.assign(raw_pending, 0, n);
-            raw_pending.erase(0, n);
-        }
-        if (!more) {   // the model began another turn: end of this one
-            st.finish = "stop";
-            break;
-        }
-        st.n_gen++;
-        slice_tok++;
-        if (gp.top_logprobs >= 0) {
-            float lp = 0;
-            sampler.top_logprobs(logits, gp.top_logprobs, top, id, &lp);
-            ojson entry = logprob_entry(ctx.tok, id, lp);
-            ojson alts = ojson::array();
-            for (const TokenProb & t : top) alts.push_back(logprob_entry(ctx.tok, t.id, t.logprob));
-            entry["top_logprobs"] = std::move(alts);
-            logprobs.push_back(std::move(entry));
-        }
-        stop_hit = apply_stop();
-        if (!send()) {
-            st.cancelled = true;
-            break;
-        }
-        if (stop_hit) {
-            st.finish = "stop";
-            break;
-        }
-        if (st.n_gen >= limit) break;
-        if (cancelled()) {
-            st.cancelled = true;
-            break;
-        }
-        engine.append(id);
-        cur_seq.push_back(id);
+    Clock::time_point gen_start;
+    std::unique_ptr<Sampler> sampler;
+    std::unique_ptr<ChatOutputParser> parser;
+    std::unique_ptr<StopFilter> stop;
+    std::string raw_pending;
+    std::string filtered;
+    std::vector<TokenProb> top;
 
-        if (ctx.opt.verbose && st.n_gen % 1024 == 0) {
-            const double cur_ms = gen_active_ms + std::chrono::duration<double, std::milli>(Clock::now() - slice_start).count();
-            fprintf(stderr, "server: generating... %d tokens (%.1f tok/s)\n", st.n_gen, cur_ms > 0 ? st.n_gen * 1000.0 / cur_ms : 0.0);
-        }
+    explicit BatchJob(const GenParams & p) : gp(p) {}
+};
 
-        // Cooperative time-sliced preemption: after >= 512 tokens and >= 6s in this slice, yield to any
-        // queued request so a long final response never blocks waiting subagent tool calls for minutes.
-        if (slice_tok >= kSliceMinTokens && ctx.engine_queue.has_waiters()) {
-            const double slice_ms = std::chrono::duration<double, std::milli>(Clock::now() - slice_start).count();
-            if (slice_ms >= kSliceMinMs) {
-                gen_active_ms += slice_ms;
-                engine.checkpoint();
-                if (ctx.opt.verbose) {
-                    fprintf(stderr, "server: yielding after %d generated tokens (%zu tok total) for queued request\n",
-                            st.n_gen, cur_seq.size());
-                }
-                if (!turn.yield(cancelled)) {
-                    st.cancelled = true;
-                    break;
-                }
-                if (!engine.set_prompt(cur_seq, [&](int, int) { return !cancelled(); })) {
-                    st.cancelled = true;
-                    break;
-                }
-                if (ctx.opt.verbose) {
-                    const EngineTimings rtm = engine.timings();
-                    fprintf(stderr, "server: resumed at %zu tok (cached %d, re-eval %d in %.1f ms)\n",
-                            cur_seq.size(), rtm.prompt_cached, rtm.prompt_tokens, rtm.prompt_ms);
-                }
-                slice_tok = 0;
-                slice_start = Clock::now();
+struct BatchScheduler {
+    Context & ctx;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<std::shared_ptr<BatchJob>> pending;
+    std::atomic<bool> stop_flag{false};
+    bool reset_req = false;
+    std::thread worker;
+
+    explicit BatchScheduler(Context & c) : ctx(c) {
+        worker = std::thread([this] { run(); });
+    }
+    ~BatchScheduler() { shutdown(); }
+
+    void shutdown() {
+        if (!worker.joinable()) return;
+        stop_flag.store(true);
+        cv.notify_all();
+        worker.join();
+    }
+
+    void reset_engine() {
+        std::unique_lock<std::mutex> lk(mu);
+        reset_req = true;
+        cv.notify_all();
+        cv.wait(lk, [this] { return !reset_req || stop_flag.load(); });
+    }
+
+    void submit(const std::shared_ptr<BatchJob> & job) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            pending.push_back(job);
+        }
+        cv.notify_one();
+    }
+
+    void finish_job(const std::shared_ptr<BatchJob> & job, bool cancelled, bool release_now) {
+        if (!cancelled && !job->stop_hit && job->parser) {
+            ChatDelta delta;
+            if (job->gp.chat) job->parser->finish(delta);
+            else if (!job->raw_pending.empty()) delta.content = "\xEF\xBF\xBD";
+            bool end_stop = false;
+            if (job->stop && job->stop->active() && !delta.content.empty()) {
+                job->filtered.clear();
+                end_stop = job->stop->push(delta.content, job->filtered);
+                delta.content.swap(job->filtered);
+            }
+            if (end_stop) job->st.finish = "stop";
+            else if (job->stop && job->stop->active()) job->stop->flush(delta.content);
+            if (!delta.empty()) {
+                std::lock_guard<std::mutex> lk(job->mu);
+                job->out_q.push_back(EmitChunk{std::move(delta), ojson::array()});
+                job->cv.notify_one();
             }
         }
+        if (!cancelled && job->gp.chat && job->parser && job->parser->n_tool_calls() > 0 && std::strcmp(job->st.finish, "stop") == 0) {
+            job->st.finish = "tool_calls";
+        }
+        if (job->st.n_gen > 0 || job->parser) {
+            job->st.gen_ms = std::chrono::duration<double, std::milli>(Clock::now() - job->gen_start).count();
+        }
+        job->st.cancelled = cancelled;
+        if (release_now && job->slot >= 0) {
+            ctx.engine.release_slot(job->slot, !cancelled && std::strcmp(job->st.finish, "stop") == 0);
+            job->slot = -1;
+        }
+        {
+            std::lock_guard<std::mutex> lk(job->mu);
+            job->done = true;
+        }
+        job->cv.notify_all();
     }
 
-    gen_active_ms += std::chrono::duration<double, std::milli>(Clock::now() - slice_start).count();
-    if (!st.cancelled && !stop_hit) {
-        // flush an unterminated message / held-back text
-        delta.clear();
-        if (gp.chat) parser.finish(delta);
-        else if (!raw_pending.empty()) delta.content = "\xEF\xBF\xBD";
-        if (apply_stop()) {
-            st.finish = "stop";
-        } else if (stop.active()) {
-            stop.flush(delta.content);
+    // Sample one token from `logits`, emit delta, and return true if `job` continues decoding.
+    bool consume_logits(const std::shared_ptr<BatchJob> & job, const float * logits, bool release_now) {
+        if (job->cancel.load(std::memory_order_relaxed) || g_shutdown.load(std::memory_order_relaxed)) {
+            finish_job(job, true, release_now);
+            return false;
         }
-        if (!send()) st.cancelled = true;
+        const int32_t id = job->sampler->sample(logits);
+        if (ctx.is_eog(id)) {
+            job->st.finish = "stop";
+            finish_job(job, false, release_now);
+            return false;
+        }
+        ChatDelta delta;
+        bool more = true;
+        if (job->gp.chat) {
+            more = job->parser->feed(id, delta);
+        } else {
+            const std::string & piece = ctx.tok.piece(id);
+            job->raw_pending += piece;
+            const size_t n = utf8_complete_len(job->raw_pending);
+            delta.content.assign(job->raw_pending, 0, n);
+            job->raw_pending.erase(0, n);
+        }
+        if (!more) {
+            job->st.finish = "stop";
+            finish_job(job, false, release_now);
+            return false;
+        }
+        job->st.n_gen++;
+        ojson lp = ojson::array();
+        if (job->gp.top_logprobs >= 0) {
+            float tok_lp = 0;
+            job->sampler->top_logprobs(logits, job->gp.top_logprobs, job->top, id, &tok_lp);
+            ojson entry = logprob_entry(ctx.tok, id, tok_lp);
+            ojson alts = ojson::array();
+            for (const TokenProb & t : job->top) alts.push_back(logprob_entry(ctx.tok, t.id, t.logprob));
+            entry["top_logprobs"] = std::move(alts);
+            lp.push_back(std::move(entry));
+        }
+        if (job->stop->active() && !delta.content.empty()) {
+            job->filtered.clear();
+            job->stop_hit = job->stop->push(delta.content, job->filtered);
+            delta.content.swap(job->filtered);
+        }
+        if (!delta.empty() || !lp.empty()) {
+            std::lock_guard<std::mutex> lk(job->mu);
+            job->out_q.push_back(EmitChunk{std::move(delta), std::move(lp)});
+            job->cv.notify_one();
+        }
+        if (job->stop_hit) {
+            job->st.finish = "stop";
+            finish_job(job, false, release_now);
+            return false;
+        }
+        if (job->st.n_gen >= job->limit) {
+            finish_job(job, false, release_now);
+            return false;
+        }
+        if (job->cancel.load(std::memory_order_relaxed) || g_shutdown.load(std::memory_order_relaxed)) {
+            finish_job(job, true, release_now);
+            return false;
+        }
+        job->next_tok = id;
+        return true;
     }
-    if (gp.chat && parser.n_tool_calls() > 0 && std::strcmp(st.finish, "stop") == 0) st.finish = "tool_calls";
-    if (!st.cancelled) engine.mark_finish(std::strcmp(st.finish, "stop") == 0);
-    st.gen_ms = gen_active_ms;
-    return st;
+
+    struct MetricsTracker {
+        double interval_s = 3.0;
+        Clock::time_point last_print = Clock::now();
+        int64_t total_gen_tok = 0;
+        double total_gen_ms = 0.0;
+        int64_t total_prefill_tok = 0;
+        double total_prefill_ms = 0.0;
+        int64_t win_gen_tok = 0;
+        double win_gen_ms = 0.0;
+        int64_t win_prefill_tok = 0;
+        double win_prefill_ms = 0.0;
+
+        MetricsTracker() {
+            if (const char * env = getenv("QW_STATS_INTERVAL_S")) interval_s = std::max(0.0, atof(env));
+        }
+
+        void reset_window() {
+            last_print = Clock::now();
+            win_gen_tok = 0; win_gen_ms = 0.0;
+            win_prefill_tok = 0; win_prefill_ms = 0.0;
+        }
+
+        static std::string fmt_bytes(size_t b) {
+            char buf[32];
+            if (b >= (1ull << 30)) snprintf(buf, sizeof(buf), "%.1f GB", b / (1024.0 * 1024.0 * 1024.0));
+            else snprintf(buf, sizeof(buf), "%.0f MB", b / (1024.0 * 1024.0));
+            return buf;
+        }
+
+        static std::string fmt_tok(int n) {
+            char buf[32];
+            if (n >= 1000) snprintf(buf, sizeof(buf), "%.1fK", n / 1000.0);
+            else snprintf(buf, sizeof(buf), "%d", n);
+            return buf;
+        }
+
+        void maybe_print(const Engine & engine, const std::vector<std::shared_ptr<BatchJob>> & active,
+                         int queued, bool prefilling, int pf_done = 0, int pf_total = 0) {
+            if (interval_s <= 0.0) return;
+            const auto now = Clock::now();
+            const double elapsed_s = std::chrono::duration<double>(now - last_print).count();
+            if (elapsed_s < interval_s) return;
+
+            char ts[32];
+            time_t tnow = time(nullptr);
+            struct tm tmv;
+            localtime_r(&tnow, &tmv);
+            strftime(ts, sizeof(ts), "%H:%M:%S", &tmv);
+
+            const EngineMemoryStats ms = engine.memory_stats();
+            const int max_s = engine.max_slots();
+
+            // Activity / context summary
+            std::string act_str;
+            if (prefilling) {
+                char buf[96];
+                snprintf(buf, sizeof(buf), "prefill %d/%d (%s/%s tok, q %d)",
+                         (int) active.size() + 1, max_s, fmt_tok(pf_done).c_str(), fmt_tok(pf_total).c_str(), queued);
+                act_str = buf;
+            } else {
+                std::string ctxs;
+                int sum_ctx = 0;
+                const int n_act = (int) active.size();
+                for (int i = 0; i < n_act; ++i) {
+                    const int c = engine.slot_ctx_used(active[i]->slot);
+                    sum_ctx += c;
+                    if (i < 4) {
+                        if (i > 0) ctxs += '+';
+                        ctxs += fmt_tok(c);
+                    }
+                }
+                if (n_act > 4) ctxs += "+..";
+                char buf[128];
+                if (n_act > 1) {
+                    snprintf(buf, sizeof(buf), "active %d/%d (ctx %s=%s, q %d)", n_act, max_s, ctxs.c_str(), fmt_tok(sum_ctx).c_str(), queued);
+                } else {
+                    snprintf(buf, sizeof(buf), "active %d/%d (ctx %s, q %d)", n_act, max_s, ctxs.c_str(), queued);
+                }
+                act_str = buf;
+            }
+
+            // Decode rate (now / avg)
+            char dec_str[96];
+            const double dec_avg = total_gen_ms > 0 ? total_gen_tok * 1000.0 / total_gen_ms : 0.0;
+            if (win_gen_tok > 0 && win_gen_ms > 0) {
+                const double dec_now = win_gen_tok * 1000.0 / win_gen_ms;
+                snprintf(dec_str, sizeof(dec_str), "%.1f now / %.1f avg tok/s (%lld gen)", dec_now, dec_avg, (long long) total_gen_tok);
+            } else if (total_gen_tok > 0) {
+                snprintf(dec_str, sizeof(dec_str), "— now / %.1f avg tok/s (%lld gen)", dec_avg, (long long) total_gen_tok);
+            } else {
+                snprintf(dec_str, sizeof(dec_str), "—");
+            }
+
+            // Prefill rate (now / avg)
+            char pf_str[96];
+            const double pf_avg = total_prefill_ms > 0 ? total_prefill_tok * 1000.0 / total_prefill_ms : 0.0;
+            if (win_prefill_tok > 0 && win_prefill_ms > 0) {
+                const double pf_now = win_prefill_tok * 1000.0 / win_prefill_ms;
+                snprintf(pf_str, sizeof(pf_str), "%.0f now / %.0f avg tok/s", pf_now, pf_avg);
+            } else if (total_prefill_tok > 0) {
+                snprintf(pf_str, sizeof(pf_str), "%.0f avg tok/s", pf_avg);
+            } else {
+                snprintf(pf_str, sizeof(pf_str), "—");
+            }
+
+            // Memory summary (matching GPU / model / KV / checkpoints / working / stash / free / total)
+            if (ms.total_ram_bytes > 0) {
+                const size_t used_bytes = ms.process_bytes ? ms.process_bytes : ms.gpu_bytes;
+                fprintf(stderr, "[%s] stats | %s | decode %s | prefill %s | mem %s (model %s, kv %s, ckpt %s, work %s, stash %s [%d], free %s / %s)\n",
+                        ts, act_str.c_str(), dec_str, pf_str,
+                        fmt_bytes(used_bytes).c_str(), fmt_bytes(ms.model_bytes).c_str(),
+                        fmt_bytes(ms.kv_bytes).c_str(), fmt_bytes(ms.ckpt_bytes).c_str(),
+                        fmt_bytes(ms.working_bytes).c_str(),
+                        fmt_bytes(ms.stash_bytes).c_str(), ms.stash_count,
+                        fmt_bytes(ms.avail_ram_bytes).c_str(), fmt_bytes(ms.total_ram_bytes).c_str());
+            }
+
+            reset_window();
+        }
+    };
+
+    void run() {
+        Engine & engine = ctx.engine;
+        const int max_slots = engine.max_slots();
+        std::vector<std::shared_ptr<BatchJob>> active;
+        active.reserve((size_t) max_slots);
+        MetricsTracker metrics;
+        bool was_idle = true;
+        auto last_sweep = Clock::now();
+
+        while (true) {
+            // 1. Drop cancelled active and queued jobs immediately
+            for (size_t i = 0; i < active.size();) {
+                if (active[i]->cancel.load(std::memory_order_relaxed) || g_shutdown.load(std::memory_order_relaxed)) {
+                    finish_job(active[i], true, true);
+                    active.erase(active.begin() + (ptrdiff_t) i);
+                } else {
+                    ++i;
+                }
+            }
+            {
+                std::vector<std::shared_ptr<BatchJob>> cancelled_pending;
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    for (auto it = pending.begin(); it != pending.end();) {
+                        if ((*it)->cancel.load(std::memory_order_relaxed) || g_shutdown.load(std::memory_order_relaxed)) {
+                            cancelled_pending.push_back(std::move(*it));
+                            it = pending.erase(it);
+                        } else {
+                            ++it;
+                        }
+                    }
+                }
+                for (auto & j : cancelled_pending) finish_job(j, true, false);
+            }
+
+            // 2. Handle deferred engine reset (when idle) or wait for work / sweep TTL every 5s
+            if (active.empty()) {
+                std::unique_lock<std::mutex> lk(mu);
+                if (reset_req) {
+                    lk.unlock();
+                    engine.reset();
+                    lk.lock();
+                    reset_req = false;
+                    cv.notify_all();
+                    continue;
+                }
+                if (pending.empty()) {
+                    was_idle = true;
+                    if (stop_flag.load() || g_shutdown.load()) break;
+                    cv.wait_for(lk, std::chrono::seconds(5), [this] {
+                        return !pending.empty() || reset_req || stop_flag.load() || g_shutdown.load();
+                    });
+                    if (reset_req) continue;
+                    if (pending.empty()) {
+                        lk.unlock();
+                        if (!stop_flag.load() && !g_shutdown.load()) engine.expire_stash();
+                        continue;
+                    }
+                }
+            }
+            if (was_idle) {
+                metrics.reset_window();
+                was_idle = false;
+            }
+
+            // 3. Admit waiting jobs into free GPU slots (up to max_slots; pause admissions if a reset is pending)
+            while ((int) active.size() < max_slots) {
+                std::shared_ptr<BatchJob> job;
+                int hint_split = 0;
+                int queued_after = 0;
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    if (reset_req) break;
+                    while (!pending.empty()) {
+                        auto cand = pending.front();
+                        pending.pop_front();
+                        if (cand->cancel.load(std::memory_order_relaxed) || g_shutdown.load(std::memory_order_relaxed)) {
+                            finish_job(cand, true, false);
+                            continue;
+                        }
+                        job = std::move(cand);
+                        queued_after = (int) pending.size();
+                        // Compute shared-prefix hint against other queued requests so Turn 1 auto-pins once
+                        for (const auto & other : pending) {
+                            if (other->cancel.load(std::memory_order_relaxed)) continue;
+                            const auto & a = job->gp.prompt;
+                            const auto & b = other->gp.prompt;
+                            const size_t lim = std::min(a.size(), b.size());
+                            size_t cm = 0;
+                            while (cm < lim && a[cm] == b[cm]) ++cm;
+                            if (cm > 0 && cm < a.size()) hint_split = std::max(hint_split, (int) cm);
+                        }
+                        break;
+                    }
+                }
+                if (!job) break;
+
+                try {
+                    if (active.size() == 1) engine.settle_slot(active[0]->slot);
+                    job->slot = engine.acquire_slot(job->gp.prompt);
+                    if (hint_split >= 512) engine.set_prompt_split_hint(hint_split);
+                    int last_done = 0;
+                    auto pf_prev = Clock::now();
+                    const bool ok = engine.set_prompt(job->gp.prompt, [&](int done, int total) {
+                        const auto now = Clock::now();
+                        const int delta_tok = done - last_done;
+                        const double delta_ms = std::chrono::duration<double, std::milli>(now - pf_prev).count();
+                        if (delta_tok > 0 && delta_ms > 0) {
+                            metrics.total_prefill_tok += delta_tok;
+                            metrics.total_prefill_ms += delta_ms;
+                            metrics.win_prefill_tok += delta_tok;
+                            metrics.win_prefill_ms += delta_ms;
+                        }
+                        last_done = done;
+                        pf_prev = now;
+                        int q_now = queued_after;
+                        {
+                            std::lock_guard<std::mutex> lk(mu);
+                            q_now = (int) pending.size();
+                        }
+                        metrics.maybe_print(engine, active, q_now, true, done, total);
+                        return !job->cancel.load(std::memory_order_relaxed) && !g_shutdown.load(std::memory_order_relaxed);
+                    });
+                    const EngineTimings tm = engine.timings();
+                    const int rem_tok = tm.prompt_tokens - last_done;
+                    const double rem_ms = std::chrono::duration<double, std::milli>(Clock::now() - pf_prev).count();
+                    if (rem_tok > 0 && rem_ms > 0) {
+                        metrics.total_prefill_tok += rem_tok;
+                        metrics.total_prefill_ms += rem_ms;
+                        metrics.win_prefill_tok += rem_tok;
+                        metrics.win_prefill_ms += rem_ms;
+                    }
+                    job->st.prompt_ms = tm.prompt_ms;
+                    job->st.n_prompt_eval = tm.prompt_tokens;
+                    job->st.n_cached = tm.prompt_cached;
+                    if (!ok) {
+                        finish_job(job, true, true);
+                        continue;
+                    }
+                    job->sampler = std::make_unique<Sampler>(job->gp.sampling, ctx.n_vocab);
+                    job->parser = std::make_unique<ChatOutputParser>(ctx.tok, job->gp.parse_tools, job->gp.thinking_open, job->gp.tool_kinds);
+                    job->stop = std::make_unique<StopFilter>(job->gp.stop);
+                    job->st.finish = "length";
+                    job->gen_start = Clock::now();
+                    if (job->limit <= 0) {
+                        finish_job(job, false, true);
+                        continue;
+                    }
+                    if (consume_logits(job, engine.logits(), true)) {
+                        active.push_back(std::move(job));
+                    }
+                } catch (...) {
+                    if (job->slot >= 0) {
+                        engine.release_slot(job->slot, false);
+                        job->slot = -1;
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(job->mu);
+                        job->error = std::current_exception();
+                        job->done = true;
+                    }
+                    job->cv.notify_all();
+                }
+            }
+
+            if (active.empty()) continue;
+
+            // 4. Advance active requests: exact single-stream MTP path when B == 1, batched decode when B >= 2
+            if (active.size() == 1) {
+                auto & j = active[0];
+                try {
+                    const auto t_step = Clock::now();
+                    engine.select_slot(j->slot);
+                    engine.append(j->next_tok);
+                    const double step_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_step).count();
+                    metrics.total_gen_tok += 1;
+                    metrics.total_gen_ms += step_ms;
+                    metrics.win_gen_tok += 1;
+                    metrics.win_gen_ms += step_ms;
+                    if (!consume_logits(j, engine.logits(), true)) active.clear();
+                } catch (...) {
+                    if (j->slot >= 0) {
+                        engine.release_slot(j->slot, false);
+                        j->slot = -1;
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(j->mu);
+                        j->error = std::current_exception();
+                        j->done = true;
+                    }
+                    j->cv.notify_all();
+                    active.clear();
+                }
+            } else {
+                const int B = (int) active.size();
+                int sids[16];
+                int32_t toks[16];
+                for (int b = 0; b < B; ++b) {
+                    sids[b] = active[b]->slot;
+                    toks[b] = active[b]->next_tok;
+                }
+                try {
+                    const auto t_step = Clock::now();
+                    engine.step_batch(sids, toks, B);
+                    const double step_ms = std::chrono::duration<double, std::milli>(Clock::now() - t_step).count();
+                    metrics.total_gen_tok += B;
+                    metrics.total_gen_ms += step_ms;
+                    metrics.win_gen_tok += B;
+                    metrics.win_gen_ms += step_ms;
+                    // Sample all B rows before releasing any finished slot so bLogits stays intact
+                    struct ToRelease { int slot; bool stop; };
+                    std::vector<ToRelease> rels;
+                    std::vector<std::shared_ptr<BatchJob>> next_active;
+                    next_active.reserve((size_t) B);
+                    for (int b = 0; b < B; ++b) {
+                        auto & j = active[b];
+                        const int s = j->slot;
+                        if (consume_logits(j, engine.batch_logits(b), false)) {
+                            next_active.push_back(j);
+                        } else {
+                            rels.push_back({s, !j->st.cancelled && std::strcmp(j->st.finish, "stop") == 0});
+                            j->slot = -1;
+                        }
+                    }
+                    for (const auto & r : rels) engine.release_slot(r.slot, r.stop);
+                    active.swap(next_active);
+                } catch (...) {
+                    auto ep = std::current_exception();
+                    for (auto & j : active) {
+                        if (j->slot >= 0) {
+                            engine.release_slot(j->slot, false);
+                            j->slot = -1;
+                        }
+                        {
+                            std::lock_guard<std::mutex> lk(j->mu);
+                            j->error = ep;
+                            j->done = true;
+                        }
+                        j->cv.notify_all();
+                    }
+                    active.clear();
+                }
+            }
+            if (!active.empty()) {
+                const auto now = Clock::now();
+                if (std::chrono::duration<double>(now - last_sweep).count() >= 10.0) {
+                    engine.expire_stash();
+                    last_sweep = now;
+                }
+                int q_now = 0;
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    q_now = (int) pending.size();
+                }
+                metrics.maybe_print(engine, active, q_now, false);
+            }
+        }
+
+        // Drain any leftover pending jobs on shutdown
+        std::deque<std::shared_ptr<BatchJob>> rem;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            rem.swap(pending);
+        }
+        for (auto & j : rem) finish_job(j, true, false);
+    }
+};
+
+GenStats generate(Context & ctx, const GenParams & gp, const CancelFn & cancelled, const EmitFn & emit) {
+    auto job = std::make_shared<BatchJob>(gp);
+    job->st.n_prompt = (int) gp.prompt.size();
+    job->limit = ctx.max_ctx - job->st.n_prompt;
+    if (gp.max_tokens >= 0) job->limit = std::min(job->limit, gp.max_tokens);
+    ctx.scheduler->submit(job);
+
+    bool emit_failed = false;
+    while (true) {
+        std::deque<EmitChunk> local;
+        bool is_done = false;
+        {
+            std::unique_lock<std::mutex> lk(job->mu);
+            if (job->out_q.empty() && !job->done) {
+                job->cv.wait_for(lk, std::chrono::milliseconds(20), [&] { return !job->out_q.empty() || job->done; });
+            }
+            local.swap(job->out_q);
+            is_done = job->done;
+        }
+        if (!emit_failed) {
+            for (auto & item : local) {
+                if (!emit(item.delta, item.logprobs)) {
+                    emit_failed = true;
+                    job->cancel.store(true, std::memory_order_relaxed);
+                    break;
+                }
+            }
+        }
+        if (!emit_failed && !is_done && cancelled()) {
+            job->cancel.store(true, std::memory_order_relaxed);
+        }
+        if (is_done && (emit_failed || local.empty())) {
+            // Ensure no final chunk was raced right before done=true
+            std::lock_guard<std::mutex> lk(job->mu);
+            if (job->out_q.empty() || emit_failed) break;
+        }
+    }
+    if (job->error) std::rethrow_exception(job->error);
+    return job->st;
 }
 
 ojson usage_json(const GenStats & st) {
@@ -688,8 +1049,7 @@ std::shared_ptr<LoadedImage> load_image(Context & ctx, const ojson & part) {
     if (emb.dim != ctx.engine.n_embd()) throw std::runtime_error("the image encoder does not match this model");
     if (ctx.next_image_id >= Engine::kMaxImages) {
         // out of ids: start over with an empty engine (requests that are waiting with images fail)
-        EngineTurn el(ctx.engine_queue, []() { return false; });
-        ctx.engine.reset();
+        ctx.scheduler->reset_engine();
         for (auto & im : ctx.images) ctx.engine.drop_image(im->id);
         ctx.images.clear();
         ctx.next_image_id = 0;
@@ -1022,7 +1382,7 @@ void on_signal(int) {
 }  // namespace
 
 int run_server(Engine & engine, Tokenizer & tokenizer, const GGUF & gguf, const ServerOptions & options, Vision * vision) {
-    Context ctx{engine, tokenizer, options, SamplerParams::from_gguf(gguf), {}, engine.n_vocab(), engine.max_ctx(), {},
+    Context ctx{engine, tokenizer, options, SamplerParams::from_gguf(gguf), nullptr, engine.n_vocab(), engine.max_ctx(), {},
                 tokenizer.token_id("<|image_pad|>"), vision, {}, {}, 0};
     for (int32_t id : {tokenizer.eos_id(), tokenizer.token_id("<|endoftext|>")}) {
         if (id >= 0 && !ctx.is_eog(id)) ctx.eog.push_back(id);
@@ -1031,6 +1391,8 @@ int run_server(Engine & engine, Tokenizer & tokenizer, const GGUF & gguf, const 
         const int32_t id = tokenizer.token_id(text);
         if (id >= 0 && !ctx.is_eog(id)) ctx.eog.push_back(id);
     }
+    BatchScheduler scheduler(ctx);
+    ctx.scheduler = &scheduler;
 
     httplib::Server svr;
     svr.new_task_queue = [] { return new httplib::ThreadPool(32); };   // queued requests each hold a thread
@@ -1127,21 +1489,8 @@ int run_server(Engine & engine, Tokenizer & tokenizer, const GGUF & gguf, const 
 
     printf("listening on http://%s:%d\n", options.host.c_str(), port);
     fflush(stdout);
-    std::atomic<bool> reaper_stop{false};
-    std::thread reaper([&ctx, &reaper_stop] {
-        int ticks = 0;
-        while (!reaper_stop.load() && !g_shutdown.load()) {
-            usleep(200 * 1000);
-            if (++ticks % 25 != 0) continue;   // sweep every ~5s when idle
-            if (uint64_t id = ctx.engine_queue.try_acquire_idle()) {
-                ctx.engine.expire_stash();
-                ctx.engine_queue.release(id);
-            }
-        }
-    });
     const bool ok = svr.listen_after_bind();
-    reaper_stop.store(true);
-    if (reaper.joinable()) reaper.join();
+    scheduler.shutdown();
     g_server = nullptr;
     return ok || g_shutdown ? 0 : 1;
 }

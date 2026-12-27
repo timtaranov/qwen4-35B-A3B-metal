@@ -3162,6 +3162,42 @@ kernel void d_mv_x(constant MvXArgs & a, device const uchar * Wt, device const h
     }
 }
 
+// Fused expert Gate + Up + SwiGLU for decode: reads each input vector x once, eliminates bHe DRAM round-trip and barrier.
+kernel void d_mv_x_gu(constant MvXArgs & a, device const uchar * Wg, device const uchar * Wu, device const half * x,
+                      device half * yh, device const int * ex,
+                      uint3 tg [[threadgroup_position_in_grid]], ushort tis [[thread_index_in_threadgroup]]) {
+    const uint r0 = tg.x * MVR, j = tg.y;
+    const uint rowBytes = fmt_row_bytes(a.K), nb = a.K / 32;
+    const ulong expOff = (ulong) ex[j] * a.rowsPer * rowBytes;
+    device const uchar * baseG = Wg + expOff;
+    device const uchar * baseU = Wu + expOff;
+    device const half4 * xr = (device const half4 *) (x + (ulong) (j / NU) * a.ldx);
+    for (uint r = 0; r < MVR; ++r) {
+        device const uchar * rowG = baseG + (ulong) (r0 + r) * rowBytes;
+        device const uchar * rowU = baseU + (ulong) (r0 + r) * rowBytes;
+        float accG = 0, accU = 0;
+        for (uint u = tis; u < nb; u += SW) {
+            float4 xv[8];
+            #pragma unroll
+            for (uint i = 0; i < 8; ++i) xv[i] = float4(xr[u * 8 + i]);
+            float4 w[8];
+            unit_w(rowG, nb, u, w);
+            float4 tg_ = 0;
+            #pragma unroll
+            for (uint i = 0; i < 8; ++i) tg_ += w[i] * xv[i];
+            accG += tg_.x + tg_.y + tg_.z + tg_.w;
+            unit_w(rowU, nb, u, w);
+            float4 tu_ = 0;
+            #pragma unroll
+            for (uint i = 0; i < 8; ++i) tu_ += w[i] * xv[i];
+            accU += tu_.x + tu_.y + tu_.z + tu_.w;
+        }
+        const float vg = simd_sum(accG);
+        const float vu = simd_sum(accU);
+        if (tis == 0) yh[(ulong) j * a.ldy + r0 + r] = half(clamp(silu1(vg) * vu, -65000.0f, 65000.0f));
+    }
+}
+
 // expert output: out[b][d] = sum_k wg[b][k] <DN[ex[b][k]] row d, act[b][k]> + wg[b][NU] * ysh[b][d].
 // One SIMD group per (MVR rows, token); the FE / 32 units of the NU experts are spread over the threads.
 struct ExpDnArgs { uint ldo; uint pad0; uint pad1; uint pad2; };

@@ -51,6 +51,10 @@ void usage(const char * prog, const std::string & default_model) {
            "  --port N         port to listen on, 0 = any free port (default: 8080)\n"
            "  --ctx N          maximum context length in tokens (default: engine default)\n"
            "  --batch N        prompt-processing batch size (default: engine default)\n"
+           "  -np N, --parallel N\n"
+           "                   requests answered at the same time, 1-12, or auto (default: auto = 8 with 96 GB of\n"
+           "                   memory or more, 6 with 64 GB, 4 below that).  Further requests wait in line; each\n"
+           "                   conversation held takes memory\n"
            "  --precise        exact weights everywhere: FP16 prompt processing (no INT8) and original GGUF\n"
            "                   decode weights (turns off default 8-bit decode of 16-bit matrices and --fast)\n"
            "  --fast           fastest decode: generate from 4-bit copies of dense non-expert matrices and\n"
@@ -133,6 +137,14 @@ int main(int argc, char ** argv) {
             int_value(eopt.max_ctx, 1);
         } else if (arg == "--batch" || arg == "-b") {
             int_value(eopt.batch, 1);
+        } else if (arg == "--parallel" || arg == "-np" || arg == "--np") {
+            const std::string v = value();
+            if (v == "auto" || v == "-1") {
+                eopt.parallel = 0;
+            } else if (!parse_int(v.c_str(), eopt.parallel) || eopt.parallel < 1 || eopt.parallel > qw::EngineOptions::kMaxParallel) {
+                fprintf(stderr, "error: %s must be auto or 1-%d\n", arg.c_str(), qw::EngineOptions::kMaxParallel);
+                return 2;
+            }
         } else if (arg == "--fast") {
             eopt.fast = true;
             eopt.precise = false;
@@ -236,7 +248,7 @@ int main(int argc, char ** argv) {
             }
         }
         if (!eopt.engram.empty()) fprintf(stderr, "n-gram embedding table: %s\n", eopt.engram.c_str());
-        fprintf(stderr, "model ready: vocab %d, context %d tokens%s\n", engine->n_vocab(), engine->max_ctx(), vision ? ", image input on" : "");
+        fprintf(stderr, "model ready: vocab %d, context %d tokens, up to %d requests at once%s\n", engine->n_vocab(), engine->max_ctx(), engine->max_slots(), vision ? ", image input on" : "");
         return qw::run_server(*engine, tokenizer, gguf, sopt, vision.get());
     } catch (const std::exception & e) {
         fprintf(stderr, "error: %s\n", e.what());

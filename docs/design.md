@@ -42,7 +42,8 @@ Process footprint after a 2.3K-token request:
 - The weights are read in the bit width they are stored in (2–3 bit formats as 4-bit), so
   lower-bit files use less memory and generate faster.
 - Memory grows with use: about 27 KB per token of context, prompt-cache snapshots of about 65 MB
-  each, and up to 24 GB for [other conversations](#several-conversations) on a 128 GB Mac.
+  each, for each of up to eight [conversations](#several-conversations) on the GPU, and up to 24 GB for
+  more that are set aside on a 128 GB Mac.
 - The n-gram table in the second shard (11–22 GB) is memory-mapped and not counted above: a
   token reads a few rows of it. When it fits next to the weights with 16 GB to spare, the server
   asks the system at start-up to read all of it into the file cache, so that generation does
@@ -62,7 +63,7 @@ Process footprint after a 2.3K-token request:
 
 Endpoints: `/v1/chat/completions` (streaming, tools, `reasoning_content`), `/v1/completions`,
 `/v1/models`, `/health`, `/tokenize`, `/detokenize`, `/apply-template`. Responses carry a
-llama.cpp-style `timings` object. Requests take turns
+llama.cpp-style `timings` object. Up to eight requests are answered together
 ([details](#several-conversations)).
 
 The server listens on localhost only by default. `--api-key` adds a bearer-token check, but it
@@ -138,15 +139,16 @@ usual OpenAI form:
   output element and wide rows are split one 32-weight unit per thread.
 - **Drafting.** A pass evaluates up to twelve tokens: the new one and guesses for the ones after
   it. `append()` only uses a drafted row when the caller's token equals the guess, so sampling
-  is untouched. The kernels are compiled with strict floating-point so that a drafted row is
-  bit-identical to an undrafted one; that cost no speed. Guesses come from two places:
+  is untouched. A drafted row is bit-identical to an undrafted one, except with `--fast`: there passes of two or more
+  tokens multiply the large matrices in half precision (`QW_MV_HALF=0` turns that off), which is close but not
+  identical ([Validation](#validation)). Guesses come from two places:
   - *The draft block*, which runs after each pass on a 4-bit copy of the output head and
     proposes up to three tokens. How many to use is decided per pass from running estimates of
     what a pass, a draft and an extra row cost and how often guesses were accepted.
   - *The context.* The engine keeps the last 8 places where every 3 consecutive tokens occurred
     and takes the one with the longest match. When at least the last 4 tokens repeat an earlier
     stretch, the 3, 7 or 11 tokens that followed there become the guesses and the draft block is
-    skipped for that pass. This is what makes copying text from the prompt fast. In passes of 6 and more
+    skipped for that pass. This is what makes copying text from the prompt fast. In passes of 10 and more
     tokens the experts' weights are read once per expert, not once per token that uses it.
 - **The n-gram table is read ahead.** At start-up the engine asks the system to read the whole
   table (11–41 GB, memory-mapped) into the file cache, so that generation does not wait for the
@@ -160,11 +162,12 @@ usual OpenAI form:
   2-bit. The IQ3_S, IQ3_XXS and IQ2_S formats of the IQ2_M file store codebook indices; they are
   re-encoded at load as 4-bit signed magnitudes, which is exact up to the 16-bit scales and took
   that file from 97 to 106 tok/s without drafting.
-- **Prompt cache.** The engine holds one conversation and reuses the longest matching prefix. The
+- **Prompt cache.** The engine holds [several conversations](#several-conversations) and reuses the longest matching prefix. The
   delta-net state cannot be rewound, so reuse works from snapshots (about 65 MB each): one at each
   prompt end, one 8 tokens before it (the chat template rewrites the last tokens of a prompt on
-  the next turn), and one about every 4K tokens of a long prompt, at most 32 (24 on Macs with
-  64 GB; below that every 8K, at most 16).
+  the next turn), and one about every 4K tokens of a long prompt, at most 8 (every 8K on Macs with
+  64 GB or less, at most 6 below 64 GB). When an answer ends normally, only the last one, the last prompt end, the one before it and
+  those at shared beginnings are kept.
 - **Conversations set aside** are copied to ordinary memory with up to three snapshots plus those at shared
   beginnings, and copied back when a later request shares more with them than with the current one.
 - **The image encoder** (`--mmproj`, `src/vision.mm`) has width 1,152, 16-pixel patches, learned
@@ -240,6 +243,8 @@ model, keep their own precision, and prompts of more than 64 new tokens are proc
 - **Accuracy:** see the table in the next section. The error in the logits is about twice the
   default's, and the most likely token changes more often.
 - `QW_FAST_NO_MIX=1` leaves the mixers as they are.
+- Passes of two or more tokens multiply in half precision. That is 3–4% faster with four and eight requests at once and no faster
+  with one (six runs each, alternating); by default there was no clear gain, so it is off there. `QW_MV_HALF=0` or `1` sets it.
 
 ## 8-bit prompt processing
 
@@ -270,43 +275,88 @@ model, keep their own precision, and prompts of more than 64 new tokens are proc
 
 ## Several conversations
 
-The engine holds one active conversation. Requests wait in a first-come, first-served queue; one whose client goes away leaves it.
+The engine has up to eight slots on the GPU, each with its own conversation: context cache, delta-net state and
+snapshots (six slots on Macs with 64 GB of memory, four below that; `-np N` sets it, 1 to 12). Requests
+beyond that wait in a first-come, first-served queue; one whose client goes away leaves it. One thread runs the engine.
 
-- **Taking turns.** When another request is waiting, an answer that has run for at least 512 tokens and 6 seconds
-  in its turn saves a checkpoint with its next-token logits, goes to the back of the queue and later resumes from
-  it without evaluating anything again. Prompt processing is not interrupted, so a long new prompt still holds the others up.
-  Reported generation speed leaves out the time spent waiting.
-- **Conversations set aside.** When a request does not continue the active conversation, that one is kept: at most eight,
-  within a memory limit of 24 GB on Macs with 128 GB of memory, 12 GB with 96 GB, 6 GB with 64 GB and 2 GB below that. One takes 0.6–0.7 GB at 12K tokens and 1.9 GB at 63K; below 512 tokens it is not kept. Over the limit, conversations whose last answer
-  ended normally go first, then the least recently used. One that is larger than the limit by itself is not kept.
-- **Expiry.** A conversation set aside is dropped after 5 minutes without use. `QW_STASH_TTL_S` sets that for
-  conversations whose last answer ended in a tool call or at the token limit, `QW_STASH_STOP_TTL_S` for those that
-  ended normally; 0 turns it off. The active conversation does not expire.
+- **Generating together.** With one request running, generation works as described above, with drafting. With two or more, each
+  pass evaluates one token of every running answer, without drafting. The weights of the dense matrices are
+  read once per pass for all of them, which is where the gain comes from.
+- **How many.** `-np auto`, the default, goes by the Mac's memory as above. More than 8 is possible but was not faster: with UD-Q4_K_M, twelve
+  requests generated at 337 tok/s in total and eight at 376 in the same session (one run each). With `-np 1` requests are answered one after the
+  other, each to its end, with drafting.
+- **Prompts** are processed one at a time, ahead of generation. Running answers pause meanwhile, and several waiting prompts
+  are processed one after the other before they go on.
+- **Choosing a slot.** A request that continues an idle conversation uses its slot as it is. Otherwise it gets an empty slot, or
+  the slot of an idle conversation, which is then set aside in ordinary memory: first of those whose last answer ended normally, then the
+  least recently used. At most eight are set aside, within 24 GB on Macs with 128 GB of memory, 12 GB with 96 GB,
+  6 GB with 64 GB and 2 GB below that. Conversations in the slots do not count towards this limit: one takes about 1.9 GB at 63K tokens.
+- **Expiry.** A conversation is dropped after some time without use, in a slot or set aside, the latest one included: 2 minutes when its last
+  answer ended normally (`QW_STASH_STOP_TTL_S`, in seconds), so that finished subagents free their memory soon, and 5 minutes when it ended in a tool
+  call or at the token limit (`QW_STASH_TTL_S`). 0 turns either off. The server cannot tell a subagent from a chat
+  waiting for its user: a 42K-token chat continued after more than 2 minutes takes 7 s to evaluate again.
 - **Shared beginnings.** A request that branches off a cached conversation gets a copy of the shared part, and the original stays
-  as it is. When a new prompt shares at least 512 tokens with a cached conversation beyond the last checkpoint, a
-  checkpoint is made where they part, so the requests after it can start there.
+  as it is. When a new prompt shares at least 512 tokens with a cached or waiting one beyond the last snapshot, a
+  snapshot is made where they part, so the requests after it can start there.
+- **Status line.** While it is working, the server prints speeds, running requests and memory use every 3 seconds;
+  `QW_STATS_INTERVAL_S` changes that, 0 turns it off.
 
-Measured on 2026-12-26 with UD-Q4_K_M:
+Measured on 2026-12-26. Distinct 2K-token prompts sent at once, 300 greedy tokens each, all answers added up; the
+ranges are over 2–6 runs. "Generation" leaves out the time the prompts took:
+
+| | 1 request | 2 requests | 4 requests | 8 requests |
+|---|---|---|---|---|
+| UD-Q4_K_M, generation | 150–160 tok/s | 185–189 | 257–292 | 336–355 |
+| UD-Q4_K_M, with prompts | 126–135 tok/s | 151–154 | 193–217 | 232–245 |
+| v0.7.0 (one after the other), with prompts | 132–135 tok/s | 137–138 | 130–136 | 131–134 |
+| UD-Q4_K_M `--fast`, generation | 181–197 tok/s | | 312–321 | 369–382 |
+| UD-IQ2_M, generation | 163–176 tok/s | | 278–299 | 331–362 |
+| UD-Q8_K_XL, generation | 141–147 tok/s | | 235–239 | 296–301 |
+
+Against llama.cpp (`llama-server -np 8 -c 65536 -fa on`, build of 2026-12-19), the same requests streamed to both. This counts the tokens that arrive
+while all requests are generating; the last column is all answers divided by the time for the whole set, prompts included. Two runs each:
+
+| File | Server | 1 request | 8 requests | 8 requests, with prompts |
+|---|---|---|---|---|
+| UD-Q8_K_XL | default | 143–146 tok/s | 306–307 | 216–217 |
+| | `--fast` | 168–179 tok/s | 323–325 | 225–226 |
+| | llama.cpp | 70 tok/s | 216 | 116–117 |
+| | llama.cpp, `draft-mtp` | 76–84 tok/s | 161–168 | 91–94 |
+| UD-Q4_K_M | default | 154–159 tok/s | 340 | 231–233 |
+| | `--fast` | 178–190 tok/s | 356 | 240–241 |
+| | llama.cpp | 89 tok/s | 295–324 | 136–148 |
+| | llama.cpp, `draft-mtp` | 105–106 tok/s | 182–183 | 101–104 |
+| UD-IQ2_M | default | 169–172 tok/s | 342–346 | 233–235 |
+| | `--fast` | 181–186 tok/s | 354–361 | 240–242 |
+| | llama.cpp | 100 tok/s | 319–320 | 146–148 |
+| | llama.cpp, `draft-mtp` | 106–120 tok/s | 186–189 | 104–105 |
+
+With `draft-mtp` and four requests llama.cpp varied widely (102–144, 127–221 and 133–205 tok/s).
+
+With UD-Q4_K_M:
 
 | | Result |
 |---|---|
-| 2,200-token answer with three short requests during it | same text as alone; 155 instead of 159 tok/s |
-| Those short requests, from sending to complete answer | 4–5 s |
+| Eight 300-token answers generated together | same tokens and probabilities as each alone, and as v0.7.0 |
+| 2,200-token answer with three short requests during it | same text as alone; 151 instead of 157 tok/s |
+| Those short requests, from sending to complete answer | 0.4–0.5 s (v0.7.0: 4–5 s) |
+| Pause of a running answer while a 42K-token prompt is processed | 8 s |
 | Four subagents at once with 12K tokens in common, first turn | 12,554, 4,371, 470 and 506 tokens evaluated |
-| Their second turn | 48–294 tokens evaluated, 0.1–0.2 s each |
-| Return to a 60K-token conversation after an unrelated request | 0.1–0.2 s (13 s to evaluate it) |
-| Memory with four 60K-token conversations | 29 GB at start, 39 GB with all four, 33 GB after 5 minutes without requests |
+| Their second turn | 86–294 tokens evaluated, 0.1 s each |
+| Return to a 60K-token conversation after an unrelated request | 0.1 s (12 s to evaluate it) |
+| Edit in the middle of a 42K-token conversation whose answer had finished | all of it evaluated again, 7.5 s (v0.7.0: 21,555 tokens, 4.1 s) |
+| Memory with four 60K-token conversations | 29 GB at start, 37 GB with all four, 30 GB once they have expired |
 
 ## Limitations in detail
 
-- One model architecture; requests take turns instead of running in parallel. Text and images only: video and audio parts
+- One model architecture; answers are generated together, prompts are processed one at a time. Text and images only: video and audio parts
   return 400.
 - Images must be sent inline (base64); remote URLs are refused. EXIF rotation is not applied.
   Large settings of `--image-max-tokens` are slow to encode (5 s for 4,000 tokens).
 - No grammar-constrained output; `tool_choice: "required"` behaves like `"auto"`.
-- The engine holds one conversation, plus up to eight set aside. The recurrent layers of this model
+- The recurrent layers of this model
   cannot be rewound, so an edit deep inside a long conversation re-processes from the nearest
-  earlier snapshot (one about every 4K tokens, or 8K with less than 64 GB of memory; fewer after it was set aside).
+  earlier snapshot (at most 8 per conversation). After an answer that ended normally few are left, so such an edit often re-processes everything.
 - **Output is close to llama.cpp's but not the same text.** Each layer picks 8 of 256 experts per
   token, and many of those choices are near-ties that rounding differences flip. With the
   choices forced to llama.cpp's, logits agree to 0.4–2% (16-bit experts); left free they differ
@@ -423,9 +473,10 @@ encoder.
 
   llama.cpp on the CPU against llama.cpp on Metal (Q4_K_M): 43%, KL 0.11, 20 of 128. The spread
   comes from experts whose router scores are nearly tied.
-- **Drafting:** the logits of 100 teacher-forced steps are bit-identical with and without drafting:
-  Q4_K_M after 2.3K and 14K tokens and on a copy request that uses passes of up to 12 tokens, by default, with
-  `--fast` and (copy request) with `--precise`; Q8_K_XL by default and with `--fast`.
+- **Drafting** (Q4_K_M, 128 teacher-forced steps after 2.3K tokens): by default and with `--precise`, logits are bit-identical to
+  v0.7.0's (by default also to v0.7.0's without drafting). With `--fast`, against the same without drafting: mean KL 0.005, at most 0.43, and the most likely token
+  changed in 2 of 128 steps; bit-identical with `QW_MV_HALF=0`. Against `--precise`, `--fast` is at a mean KL of 0.041 with half precision and 0.038 without.
+- **Generating together** (Q4_K_M): eight requests at once gave the same 300 tokens and token probabilities each as alone.
 - **Weight formats:** the re-encoded IQ3_S, IQ3_XXS and IQ2_S rows decode to within 0.02–0.07% of
   the reference decoder (the rounding of their scales to 16 bits).
 - **Prompt cache:** a repeated prompt, an extended prompt, an edited tail and a deep edit give the
